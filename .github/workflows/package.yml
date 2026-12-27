@@ -66,7 +66,7 @@ concurrency:
 
 jobs:
   package:
-    runs-on: macos-26
+    runs-on: macos-15-intel
     timeout-minutes: 360
     env:
       HOMEBREW_NO_AUTO_UPDATE: 1
@@ -193,22 +193,41 @@ jobs:
 
       - name: tools
         run: |
-          brew install dtc llvm lld cmake mtools ninja bison pkgconf rustup blacktop/tap/ipsw unifdef zstd openssl@3 glslang
-          LLVM_PREFIX=$(brew --prefix llvm)
-          LLD_PREFIX=$(brew --prefix lld)
+          export HOMEBREW_NO_INSTALL_UPGRADE=1
+          export HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK=1
+          brew install dtc mtools bison unifdef
           BISON_PREFIX=$(brew --prefix bison)
-          # Keep Homebrew llvm OFF PATH so Xcode clang compiles XNU/macOS cleanly.
+
+          EXTRA_BIN="$(pwd)/extra-bin"
+          mkdir -p "$EXTRA_BIN"
+          curl -fsSL https://github.com/blacktop/ipsw/releases/download/v3.1.763/ipsw_3.1.763_macOS_x86_64.tar.gz | tar -xz -C "$EXTRA_BIN" ipsw
+          chmod +x "$EXTRA_BIN/ipsw"
+
+          GLSLANG_DIR="$(pwd)/glslang-prebuilt"
+          mkdir -p "$GLSLANG_DIR"
+          curl -fsSL https://github.com/KhronosGroup/glslang/releases/download/16.7.0/glslang-16.7.0-macos-universal-release.tar.gz | tar -xz -C "$GLSLANG_DIR"
+
+          LLVM_DIR="$(pwd)/llvm-prebuilt"
+          mkdir -p "$LLVM_DIR"
+          curl -fsSL https://github.com/llvm/llvm-project/releases/download/llvmorg-19.1.7/LLVM-19.1.7-macOS-X64.tar.xz | tar -xJ --strip-components=1 -C "$LLVM_DIR"
+          LLVM_PREFIX="$LLVM_DIR"
+
+          # Keep prebuilt llvm OFF PATH so Xcode clang compiles XNU/macOS cleanly.
           {
             echo "$HOME/.cargo/bin"
             echo "$BISON_PREFIX/bin"
+            echo "$EXTRA_BIN"
+            echo "$GLSLANG_DIR/bin"
           } >> "$GITHUB_PATH"
+          export PATH="$HOME/.cargo/bin:$BISON_PREFIX/bin:$EXTRA_BIN:$GLSLANG_DIR/bin:$PATH"
+
           TOOLCHAIN_DIR="$(pwd)/uefi-toolchain"
           mkdir -p "$TOOLCHAIN_DIR"
-          for name in clang llvm-lib llvm-rc llvm-nm llvm-objcopy; do
+          for name in clang llvm-lib llvm-rc llvm-nm llvm-objcopy lld-link; do
             ln -sf "$LLVM_PREFIX/bin/$name" "$TOOLCHAIN_DIR/$name"
           done
-          ln -sf "$LLD_PREFIX/bin/lld-link" "$TOOLCHAIN_DIR/lld-link"
           echo "CLANG_BIN=$TOOLCHAIN_DIR/" >> "$GITHUB_ENV"
+          echo "LLVM_PREBUILT_BIN=$LLVM_PREFIX/bin" >> "$GITHUB_ENV"
           echo "NATIVE_METAL_DIR=$(pwd)/NativeMetal" >> "$GITHUB_ENV"
           echo "UNIXNU_NATIVEMETAL_DIR=$(pwd)/NativeMetal" >> "$GITHUB_ENV"
 
@@ -378,7 +397,7 @@ jobs:
             STOCK_BOOT=$(find device/.cache/firmware -name boot.img -print -quit 2>/dev/null || true)
           fi
           [ -f "$STOCK_BOOT" ] || { echo "stock boot.img not found under device/.cache/firmware" >&2; exit 1; }
-          LLVM_BIN="$(brew --prefix llvm)/bin"
+          LLVM_BIN="${LLVM_PREBUILT_BIN:-$(brew --prefix llvm)/bin}"          
           make -C . selector LLVM_BIN="$LLVM_BIN" AARCH64_CC="$LLVM_BIN/clang"
           python3 tools/build_dualboot_images.py \
             --boot-dir "$WORK_DIR/boot" \
