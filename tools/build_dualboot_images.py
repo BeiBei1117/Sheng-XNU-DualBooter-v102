@@ -22,7 +22,7 @@ import urllib.request
 
 ROOT = Path(__file__).resolve().parents[1]
 PACKER = ROOT / "tools" / "pack_dual_boot.py"
-DEVICE_STOCK_BOOT_URL = "https://github.com/BeiBei1117/Sheng-XNU-DualBooter/releases/download/stock-boot-225a9b14/boot_b-stock.img"
+DEVICE_STOCK_BOOT_URL = "https://github.com/BeiBei1117/Sheng-XNU-DualBooter-v102/releases/download/stock-boot-225a9b14/boot_b-stock.img"
 DEVICE_STOCK_BOOT_SHA256 = "6726d30b014fbbf59c2f39e3e71e3bab932500f03bed8bd5c15d0e171071fe54"
 
 

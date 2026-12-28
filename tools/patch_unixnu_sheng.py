@@ -18,6 +18,7 @@ import argparse
 import json
 from pathlib import Path
 import re
+import subprocess
 import sys
 import tomllib
 
@@ -30,6 +31,32 @@ MIN_DATA_GIB = 8
 
 class PatchError(RuntimeError):
     pass
+
+
+def apply_bootreset_patch(device_dir: Path) -> None:
+    """Clear the SDAM 'bootloader' restart reason before macOS restarts or halts.
+
+    Upstream v1.0.2/main still write the persistent reboot-reason cell when
+    uefi-watchdog=1, so ABL sends the next boot to fastboot.  Apply the
+    huanmeng fix (BootReset.c platform_halt_restart clears the cell) before
+    compiling the kernel.  The patch is part of this fork, not an upstream
+    change; it is applied to the freshly checked-out device source.
+    """
+    patch_path = Path(__file__).resolve().parents[1] / "patches" / "bootreset-clear-fastboot-flag.patch"
+    if not patch_path.is_file():
+        raise PatchError(f"BootReset patch not found: {patch_path}")
+    result = subprocess.run(
+        ["patch", "-p1", "-N", "-i", str(patch_path)],
+        cwd=str(device_dir),
+        capture_output=True,
+        text=True,
+    )
+    if result.returncode != 0:
+        raise PatchError(f"BootReset patch failed:\n{result.stdout}\n{result.stderr}")
+    target = device_dir / "package" / "BootReset.c"
+    if not target.is_file() or "boot_reset_clear_bootloader" not in target.read_text(errors="replace"):
+        raise PatchError("BootReset patch did not produce boot_reset_clear_bootloader")
+    print("applied BootReset SDAM clear patch to package/BootReset.c")
 
 
 def compute_geometry(userdata: dict, partition_gib: int) -> dict:
@@ -202,6 +229,7 @@ def apply_patch(device_dir: Path, partition_gib: int, data_gib: int | None = Non
 
     root_layout_path.write_text(root_text)
     board_path.write_text(board_text)
+    apply_bootreset_patch(device_dir)
 
     if output is not None:
         output.append(report)
