@@ -11,14 +11,19 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import tempfile
+import time
 from pathlib import Path
 import re
 import shutil
 import subprocess
 import sys
+import urllib.request
 
 ROOT = Path(__file__).resolve().parents[1]
 PACKER = ROOT / "tools" / "pack_dual_boot.py"
+DEVICE_STOCK_BOOT_URL = "https://github.com/BeiBei1117/Sheng-XNU-DualBooter/releases/download/stock-boot-225a9b14/boot_b-stock.img"
+DEVICE_STOCK_BOOT_SHA256 = "6726d30b014fbbf59c2f39e3e71e3bab932500f03bed8bd5c15d0e171071fe54"
 
 
 def sha256_file(path: Path) -> str:
@@ -41,6 +46,37 @@ def output_name(path: Path) -> str:
     return "boot-dualboot.img"
 
 
+def use_device_stock_boot(fallback: Path) -> Path:
+    """Use this tablet's own stock HyperOS boot kernel (boot_b backup).
+
+    The firmware cached by the upstream build is a different sheng release.
+    Use the exact Android kernel from the tablet being converted, downloaded
+    from this fork's release asset, with a hard SHA-256 check.
+    """
+    dest = Path(tempfile.gettempdir()) / "sheng-device-boot_b-stock.img"
+    last_error: Exception | None = None
+    for attempt in range(1, 6):
+        try:
+            if dest.is_file() and sha256_file(dest) == DEVICE_STOCK_BOOT_SHA256:
+                break
+            print(f"downloading device stock boot (attempt {attempt}): {DEVICE_STOCK_BOOT_URL}", flush=True)
+            with urllib.request.urlopen(DEVICE_STOCK_BOOT_URL, timeout=180) as response:
+                with dest.open("wb") as handle:
+                    shutil.copyfileobj(response, handle)
+            if sha256_file(dest) != DEVICE_STOCK_BOOT_SHA256:
+                dest.unlink(missing_ok=True)
+                raise RuntimeError("downloaded device stock boot SHA-256 mismatch")
+            break
+        except Exception as exc:  # noqa: BLE001 - report the network error clearly
+            last_error = exc
+            print(f"device stock boot download failed: {exc}", flush=True)
+            time.sleep(3)
+    else:
+        raise SystemExit(f"could not fetch verified device stock boot from {DEVICE_STOCK_BOOT_URL}: {last_error}")
+    print(f"using device stock boot: {dest} sha256={DEVICE_STOCK_BOOT_SHA256}", flush=True)
+    return dest
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--boot-dir", type=Path, required=True, help="official output .../boot directory")
@@ -51,7 +87,7 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
 
     boot_dir = args.boot_dir.resolve()
-    stock_boot = args.stock_boot.resolve()
+    stock_boot = use_device_stock_boot(args.stock_boot.resolve())
     selector = args.selector.resolve()
     output_dir = args.output_dir.resolve()
     if not boot_dir.is_dir():

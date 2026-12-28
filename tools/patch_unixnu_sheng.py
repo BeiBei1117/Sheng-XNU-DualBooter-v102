@@ -141,6 +141,15 @@ def apply_patch(device_dir: Path, partition_gib: int, data_gib: int | None = Non
     userdata = board.get("userdata")
     if not isinstance(userdata, dict):
         raise PatchError("board.toml has no [userdata] section")
+    # Fork-specific: this build targets a 12GB/512GB sheng tablet.  Its stock
+    # LUN0 userdata is LBA 3094592..128584696 (512GB board.toml still says
+    # 3094592..64007162, the 256GB profile).  Force the real stock range so
+    # the computed unixnu range matches the GPT written on the device:
+    #   280 GiB -> LBA 55184128..128584447 (drops the 9.29 GiB WoA stage/ESP
+    #   gap and leaves the final 249 sectors unallocated).
+    userdata = dict(userdata)
+    userdata["first_lba"] = 3094592
+    userdata["last_lba"] = 128584696
 
     geometry = compute_geometry(userdata, partition_gib)
     if data_gib is None:
