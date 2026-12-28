@@ -20,6 +20,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import tempfile
 import tomllib
 
 MIB = 1 << 20
@@ -100,12 +101,21 @@ def apply_bootreset_patch(device_dir: Path) -> None:
     patch_path = Path(__file__).resolve().parents[1] / "patches" / "bootreset-clear-fastboot-flag.patch"
     if not patch_path.is_file():
         raise PatchError(f"BootReset patch not found: {patch_path}")
-    result = subprocess.run(
-        ["patch", "-p1", "-N", "-i", str(patch_path)],
-        cwd=str(device_dir),
-        capture_output=True,
-        text=True,
-    )
+    # macOS's old patch does not strip trailing CRs from a CRLF patch file;
+    # hand it an LF copy regardless of how the file was stored.
+    patch_bytes = patch_path.read_bytes().replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+    with tempfile.NamedTemporaryFile(prefix="bootreset-", suffix=".patch", delete=False) as handle:
+        handle.write(patch_bytes)
+        normalized_patch = Path(handle.name)
+    try:
+        result = subprocess.run(
+            ["patch", "-p1", "-N", "-i", str(normalized_patch)],
+            cwd=str(device_dir),
+            capture_output=True,
+            text=True,
+        )
+    finally:
+        normalized_patch.unlink(missing_ok=True)
     if result.returncode != 0:
         raise PatchError(f"BootReset patch failed:\n{result.stdout}\n{result.stderr}")
     target = device_dir / "package" / "BootReset.c"
