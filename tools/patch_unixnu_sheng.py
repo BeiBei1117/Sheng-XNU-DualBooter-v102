@@ -18,6 +18,7 @@ import argparse
 import json
 from pathlib import Path
 import re
+import subprocess
 import sys
 import tomllib
 
@@ -30,6 +31,87 @@ MIN_DATA_GIB = 8
 
 class PatchError(RuntimeError):
     pass
+
+
+DEVICE_SOURCE_COMMIT = "68e4e530477c6629341bcb4603cd3306bd337d9f"
+NATIVEMETAL_SOURCE_COMMIT = "19d7e705ad716b3659908a7bc2eb7536de0b65e0"
+
+
+def run_git(args: list[str], cwd: Path) -> subprocess.CompletedProcess:
+    result = subprocess.run(["git", *args], cwd=str(cwd), capture_output=True, text=True)
+    if result.returncode != 0:
+        raise PatchError(
+            f"git {' '.join(args)} failed (exit {result.returncode}):\n"
+            f"{result.stdout[-2000:]}\n{result.stderr[-2000:]}"
+        )
+    return result
+
+
+def pin_main_sources(device_dir: Path) -> None:
+    """Pin sources to the exact commits the 289 GiB root image was built from.
+
+    The macos-15 workflow in this fork checks out UniXNU-sheng v1.0.2 and
+    NativeMetal 6e484f52; this build needs the main commits used by the
+    locally generated 289 GiB root image.  Replace both checkouts in place,
+    including the device submodules, before patching.
+    """
+    repo_root = device_dir.resolve().parent
+
+    def fetch_commit(repo: Path, sha: str, label: str) -> None:
+        try:
+            run_git(["-C", str(repo), "fetch", "--depth", "1", "origin", sha], repo_root)
+        except PatchError as exc:
+            print(f"{label}: fetch of {sha} failed, trying origin/main instead: {exc}", flush=True)
+            run_git(["-C", str(repo), "fetch", "--depth", "1", "origin", "main"], repo_root)
+            fetched = run_git(["-C", str(repo), "rev-parse", "FETCH_HEAD"], repo_root).stdout.strip()
+            if fetched != sha:
+                raise PatchError(
+                    f"{label}: origin/main is {fetched}, expected pinned commit {sha}; "
+                    "refusing to build a different revision"
+                ) from exc
+        run_git(["-C", str(repo), "checkout", "--force", "FETCH_HEAD"], repo_root)
+        head = run_git(["-C", str(repo), "rev-parse", "HEAD"], repo_root).stdout.strip()
+        if head != sha:
+            raise PatchError(f"{label}: checked out {head}, expected {sha}")
+        print(f"{label} pinned to {head}", flush=True)
+
+    fetch_commit(device_dir, DEVICE_SOURCE_COMMIT, "UniXNU-sheng")
+    run_git(["-C", str(device_dir), "submodule", "sync", "--recursive"], repo_root)
+    run_git(["-C", str(device_dir), "submodule", "update", "--init", "--recursive", "--force"], repo_root)
+    submodule_head = run_git(["-C", str(device_dir / "drivers/ShengUfs"), "rev-parse", "HEAD"], repo_root).stdout.strip()
+    print(f"ShengUfs submodule pinned to {submodule_head}", flush=True)
+
+    native_metal = repo_root / "NativeMetal"
+    if (native_metal / ".git").exists():
+        fetch_commit(native_metal, NATIVEMETAL_SOURCE_COMMIT, "NativeMetal")
+    else:
+        print(f"NativeMetal checkout not found at {native_metal}; keeping caller tree", flush=True)
+
+
+def apply_bootreset_patch(device_dir: Path) -> None:
+    """Clear the SDAM 'bootloader' restart reason before macOS restarts or halts.
+
+    Upstream v1.0.2/main still write the persistent reboot-reason cell when
+    uefi-watchdog=1, so ABL sends the next boot to fastboot.  Apply the
+    huanmeng fix (BootReset.c platform_halt_restart clears the cell) before
+    compiling the kernel.  The patch is part of this fork, not an upstream
+    change; it is applied to the freshly checked-out device source.
+    """
+    patch_path = Path(__file__).resolve().parents[1] / "patches" / "bootreset-clear-fastboot-flag.patch"
+    if not patch_path.is_file():
+        raise PatchError(f"BootReset patch not found: {patch_path}")
+    result = subprocess.run(
+        ["patch", "-p1", "-N", "-i", str(patch_path)],
+        cwd=str(device_dir),
+        capture_output=True,
+        text=True,
+    )
+    if result.returncode != 0:
+        raise PatchError(f"BootReset patch failed:\n{result.stdout}\n{result.stderr}")
+    target = device_dir / "package" / "BootReset.c"
+    if not target.is_file() or "boot_reset_clear_bootloader" not in target.read_text(errors="replace"):
+        raise PatchError("BootReset patch did not produce boot_reset_clear_bootloader")
+    print("applied BootReset SDAM clear patch to package/BootReset.c")
 
 
 def compute_geometry(userdata: dict, partition_gib: int) -> dict:
@@ -127,6 +209,7 @@ def patch_root_layout_text(text: str) -> str:
 def apply_patch(device_dir: Path, partition_gib: int, data_gib: int | None = None,
                 *, output: dict | None = None) -> dict:
     device_dir = device_dir.resolve()
+    pin_main_sources(device_dir)
     board_path = device_dir / "board.toml"
     root_layout_path = device_dir / "drivers/ShengUfs/RootLayout.h"
     if not board_path.is_file():
@@ -141,6 +224,15 @@ def apply_patch(device_dir: Path, partition_gib: int, data_gib: int | None = Non
     userdata = board.get("userdata")
     if not isinstance(userdata, dict):
         raise PatchError("board.toml has no [userdata] section")
+    # Fork-specific: this build targets a 12GB/512GB sheng tablet.  Its stock
+    # LUN0 userdata is LBA 3094592..128584696 (512GB board.toml still says
+    # 3094592..64007162, the 256GB profile).  Force the real stock range so
+    # the computed unixnu range matches the GPT written on the device:
+    #   280 GiB -> LBA 55184128..128584447 (drops the 9.29 GiB WoA stage/ESP
+    #   gap and leaves the final 249 sectors unallocated).
+    userdata = dict(userdata)
+    userdata["first_lba"] = 3094592
+    userdata["last_lba"] = 128584696
 
     geometry = compute_geometry(userdata, partition_gib)
     if data_gib is None:
@@ -193,6 +285,7 @@ def apply_patch(device_dir: Path, partition_gib: int, data_gib: int | None = Non
 
     root_layout_path.write_text(root_text)
     board_path.write_text(board_text)
+    apply_bootreset_patch(device_dir)
 
     if output is not None:
         output.append(report)
