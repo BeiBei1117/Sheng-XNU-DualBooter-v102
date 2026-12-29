@@ -277,6 +277,70 @@ def enable_dpu_layers_arg(text: str) -> str:
     return "".join(lines)
 
 
+def apply_os404_battery_fix(device_dir: Path) -> None:
+    """Apply the OS4.0.4.0.XNXCNMX battery-manager property-ID table (+1).
+
+    Upstream issue #259: on HyperOS OS4.0.4.0 the vendor qti_battery_charger
+    property IDs shifted by +1 from 0xa5 onward.  With the old IDs the second
+    fuel gauge is misread (Gauge2Remaining=0) and the keyboard cover blocks
+    USB-C charger detection.  Two OS4.0.4 units verified the +1 mapping and
+    the zero-gauge fallback guard from PR #198.
+
+    Only this tablet's installed OS4.0.4.0 needs these IDs; do not apply to
+    OS4.0.24/OS1.0.1.0 boards.
+    """
+
+    def replace_once(path: Path, old: str, new: str, label: str) -> None:
+        if not path.is_file():
+            raise PatchError(f"battery source missing: {path}")
+        text = path.read_text()
+        count = text.count(old)
+        if count != 1:
+            raise PatchError(f"{label}: expected exactly one match in {path.name}, found {count}")
+        path.write_text(text.replace(old, new, 1))
+
+    package = device_dir / "package"
+    replace_once(
+        package / "ShengBattmgr.h",
+        "#define SHENG_BATTMGR_KEYBOARD_PLUGIN 0xe4u",
+        "#define SHENG_BATTMGR_KEYBOARD_PLUGIN 0xe5u",
+        "OS4.0.4 keyboard plugin property 0xe4 -> 0xe5",
+    )
+    replace_once(
+        package / "ShengChargeAuth.c",
+        "SlaveAuthentic = 0xa5,",
+        "SlaveAuthentic = 0xa6,",
+        "OS4.0.4 SlaveAuthentic 0xa5 -> 0xa6",
+    )
+    battmgr = package / "ShengBattmgr.c"
+    replace_once(
+        battmgr,
+        "[BmGauge2Remaining] = {SHENG_BATTMGR_OP_BOARD_GET, 0xa6, 0},",
+        "[BmGauge2Remaining] = {SHENG_BATTMGR_OP_BOARD_GET, 0xa7, 0},",
+        "OS4.0.4 Gauge2Remaining 0xa6 -> 0xa7",
+    )
+    replace_once(
+        battmgr,
+        "[BmGauge2Full] = {SHENG_BATTMGR_OP_BOARD_GET, 0xa7, 0},",
+        "[BmGauge2Full] = {SHENG_BATTMGR_OP_BOARD_GET, 0xa8, 0},",
+        "OS4.0.4 Gauge2Full 0xa7 -> 0xa8",
+    )
+    replace_once(
+        battmgr,
+        "[BmSlaveAuthentic] = {SHENG_BATTMGR_OP_BOARD_GET, 0xa5, 1},",
+        "[BmSlaveAuthentic] = {SHENG_BATTMGR_OP_BOARD_GET, 0xa6, 1},",
+        "OS4.0.4 BmSlaveAuthentic 0xa5 -> 0xa6",
+    )
+    replace_once(
+        battmgr,
+        "    const int gauges = HAS(BmGauge1Remaining) && HAS(BmGauge1Full) && HAS(BmGauge2Remaining) && HAS(BmGauge2Full);",
+        "    const int gauges = HAS(BmGauge1Remaining) && HAS(BmGauge1Full) && HAS(BmGauge2Remaining) && HAS(BmGauge2Full) &&\n"
+        "                       V(BmGauge1Remaining) > 0 && V(BmGauge1Full) > 0 && V(BmGauge2Remaining) > 0 && V(BmGauge2Full) > 0;",
+        "zero-gauge fallback guard from PR #198",
+    )
+    print("applied OS4.0.4 battery property-ID shift (0xe5/0xa6/0xa7/0xa8) and zero-gauge fallback guard", flush=True)
+
+
 def apply_patch(device_dir: Path, partition_gib: int, data_gib: int | None = None,
                 *, output: dict | None = None) -> dict:
     device_dir = device_dir.resolve()
@@ -370,6 +434,7 @@ def apply_patch(device_dir: Path, partition_gib: int, data_gib: int | None = Non
     root_layout_path.write_text(root_text)
     board_path.write_text(board_text)
     apply_bootreset_patch(device_dir)
+    apply_os404_battery_fix(device_dir)
 
     if output is not None:
         output.append(report)
