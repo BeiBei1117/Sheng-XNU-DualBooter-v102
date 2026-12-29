@@ -237,6 +237,28 @@ jobs:
           done
           [ "$ok" = 1 ]
 
+      - name: prefetch stock firmware and fingerprint TAs
+        working-directory: device
+        run: |
+          # The fingerprint runtime is built before the firmware preflight runs.
+          # Download and unpack the pinned stock archive here so the owner TAs
+          # (fpcsheng.mbn and keymint.mbn) exist in the device firmware cache
+          # before build-boot-runtime.py stages the fingerprint addon.
+          python3 scripts/download-sheng-firmware.py
+          python3 scripts/extract-sheng-firmware.py --delete-archive
+          python3 - <<'PY'
+          import hashlib, json
+          from pathlib import Path
+          manifest = json.loads(Path('firmware/fingerprint/manifest.json').read_text())
+          cache = Path('.cache/firmware/qcom/sm8550/sheng')
+          for name, expected in manifest['files'].items():
+              data = (cache / name).read_bytes()
+              allowed = [expected['sha256']] + list(expected.get('alt_sha256', []))
+              if len(data) != expected['bytes'] or hashlib.sha256(data).hexdigest() not in allowed:
+                  raise SystemExit(f'fingerprint TA verification failed: {name}')
+              print(f'verified fingerprint TA {name}: {len(data)} bytes sha256={hashlib.sha256(data).hexdigest()}')
+          PY
+
       - name: platform seed
         id: seed-key
         env:

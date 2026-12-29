@@ -266,16 +266,6 @@ def apply_patch(device_dir: Path, partition_gib: int, data_gib: int | None = Non
         geometry["unixnu_last_lba"],
         data_gib,
     )
-    # The pinned UniXNU core (4a9aab) predates the sheng-biometricd-only
-    # fingerprint change in device main 68e4e530; its runtime builder still
-    # requires a legacy org.unixnu.*fingerprint*.plist.  Disable the optional
-    # macOS fingerprint runtime for this boot build instead of changing the
-    # core or rebuilding the already-flashed 289 GiB root image.
-    board_text, fingerprint_edits = re.subn(
-        r'(?m)^(\s*"?fingerprint"?\s*=\s*)true(\s*)$', r"\1false\2", board_text
-    )
-    if fingerprint_edits != 1:
-        raise PatchError(f"board.toml: expected one fingerprint = true entry, found {fingerprint_edits}")
     root_text = patch_root_layout_text(root_layout_path.read_text())
 
     # Validate the patched TOML before writing either file.
@@ -295,8 +285,8 @@ def apply_patch(device_dir: Path, partition_gib: int, data_gib: int | None = Non
     if value is not None and value != data_gib:
         raise PatchError("patched macOS data_gib validation failed")
     fingerprint = macos.get("payload", {}).get("runtime", {}).get("fingerprint")
-    if fingerprint is not False:
-        raise PatchError("patched macOS fingerprint runtime was not disabled")
+    if fingerprint is not True:
+        raise PatchError("patched macOS fingerprint runtime is not enabled")
 
     # Check GitHub output format early too.
     report = {
