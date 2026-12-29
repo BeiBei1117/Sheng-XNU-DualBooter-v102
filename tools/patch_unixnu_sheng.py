@@ -216,6 +216,38 @@ def patch_root_layout_text(text: str) -> str:
     )
 
 
+def enable_macos_gpu_power_args(text: str) -> str:
+    """Enable the stock ACD/IFPC GPU power features for the macOS 27.3 entry.
+
+    Both switches are already implemented in the pinned UniXNU-sheng GPU driver
+    and have been hardware-tested by the huanmeng project on sheng 12GB.  They
+    are supplied as boot arguments only; no kernel, root image or Data change
+    is required.  Target exactly the macOS override command line, identified by
+    also carrying gpu-addon=1 and fingerprint=1.
+    """
+    lines = text.splitlines(keepends=True)
+    hits = 0
+    for index, raw in enumerate(lines):
+        if ('"kernel_args"' in raw and '"gpu-addon=1"' in raw
+                and '"fingerprint=1"' in raw):
+            has_acd = '"gpu-acd=1"' in raw
+            has_ifpc = '"gpu-ifpc=1"' in raw
+            if has_acd and has_ifpc:
+                hits += 1
+                continue
+            if has_acd or has_ifpc:
+                raise PatchError("board.toml: only one macOS GPU power argument is present")
+            old = '"gpu-addon=1"'
+            raw = raw.replace(old, '"gpu-addon=1", "gpu-acd=1", "gpu-ifpc=1"', 1)
+            lines[index] = raw
+            hits += 1
+    if hits != 1:
+        raise PatchError(
+            f"board.toml: expected one macOS kernel_args entry with gpu-addon and fingerprint, found {hits}"
+        )
+    return "".join(lines)
+
+
 def apply_patch(device_dir: Path, partition_gib: int, data_gib: int | None = None,
                 *, output: dict | None = None) -> dict:
     device_dir = device_dir.resolve()
@@ -266,6 +298,7 @@ def apply_patch(device_dir: Path, partition_gib: int, data_gib: int | None = Non
         geometry["unixnu_last_lba"],
         data_gib,
     )
+    board_text = enable_macos_gpu_power_args(board_text)
     root_text = patch_root_layout_text(root_layout_path.read_text())
 
     # Validate the patched TOML before writing either file.
@@ -287,6 +320,12 @@ def apply_patch(device_dir: Path, partition_gib: int, data_gib: int | None = Non
     fingerprint = macos.get("payload", {}).get("runtime", {}).get("fingerprint")
     if fingerprint is not True:
         raise PatchError("patched macOS fingerprint runtime is not enabled")
+    kernel_args = macos.get("payload", {}).get("kernel_args", [])
+    for flag in ("gpu-acd=1", "gpu-ifpc=1"):
+        if flag not in kernel_args:
+            raise PatchError(f"patched macOS kernel_args is missing {flag}")
+    if len(" ".join(kernel_args)) > 1000:
+        raise PatchError("patched macOS kernel_args exceeds the 1000-byte boot argument limit")
 
     # Check GitHub output format early too.
     report = {
