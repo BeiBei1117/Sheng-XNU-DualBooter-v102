@@ -216,6 +216,34 @@ def patch_root_layout_text(text: str) -> str:
     )
 
 
+def enable_passcode_reset_arg(text: str) -> str:
+    """Add passcode-reset=1 to the macOS 27.3 boot arguments (one-shot keybag reset).
+
+    This image is intended ONLY for a single RAM boot via fastboot boot, so that
+    the stale software keybag can be reset before the orphaned Data Protection
+    keychain directory is moved aside.  It must never be flashed as boot_a.
+    """
+    lines = text.splitlines(keepends=True)
+    hits = 0
+    for index, raw in enumerate(lines):
+        if ('"kernel_args"' in raw and '"gpu-addon=1"' in raw
+                and '"fingerprint=1"' in raw):
+            if '"passcode-reset=1"' in raw:
+                hits += 1
+                continue
+            if '"passcode-reset=' in raw:
+                raise PatchError("board.toml: an unexpected passcode-reset value is already present")
+            old = '"fingerprint=1"'
+            raw = raw.replace(old, '"fingerprint=1", "passcode-reset=1"', 1)
+            lines[index] = raw
+            hits += 1
+    if hits != 1:
+        raise PatchError(
+            f"board.toml: expected one macOS kernel_args entry with gpu-addon and fingerprint, found {hits}"
+        )
+    return "".join(lines)
+
+
 def apply_patch(device_dir: Path, partition_gib: int, data_gib: int | None = None,
                 *, output: dict | None = None) -> dict:
     device_dir = device_dir.resolve()
@@ -266,6 +294,7 @@ def apply_patch(device_dir: Path, partition_gib: int, data_gib: int | None = Non
         geometry["unixnu_last_lba"],
         data_gib,
     )
+    board_text = enable_passcode_reset_arg(board_text)
     root_text = patch_root_layout_text(root_layout_path.read_text())
 
     # Validate the patched TOML before writing either file.
@@ -287,6 +316,11 @@ def apply_patch(device_dir: Path, partition_gib: int, data_gib: int | None = Non
     fingerprint = macos.get("payload", {}).get("runtime", {}).get("fingerprint")
     if fingerprint is not True:
         raise PatchError("patched macOS fingerprint runtime is not enabled")
+    kernel_args = macos.get("payload", {}).get("kernel_args", [])
+    if "passcode-reset=1" not in kernel_args:
+        raise PatchError("patched macOS kernel_args is missing passcode-reset=1")
+    if len(" ".join(kernel_args)) > 1000:
+        raise PatchError("patched macOS kernel_args exceeds the 1000-byte boot argument limit")
 
     # Check GitHub output format early too.
     report = {
