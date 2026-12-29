@@ -248,6 +248,35 @@ def enable_macos_gpu_power_args(text: str) -> str:
     return "".join(lines)
 
 
+def enable_dpu_layers_arg(text: str) -> str:
+    """Use a single compositing layer on the internal display (huanmeng daily config).
+
+    Huanmeng's hardware-tested stable configuration with gpu-acd=1/gpu-ifpc=1
+    sets dpu-layers=1.  Keep the display to one layer to avoid the
+    multi-layer/GPU-power interaction seen as slow wake and browser stalls.
+    """
+    lines = text.splitlines(keepends=True)
+    hits = 0
+    for index, raw in enumerate(lines):
+        if ('"kernel_args"' in raw and '"gpu-addon=1"' in raw
+                and '"gpu-acd=1"' in raw and '"gpu-ifpc=1"' in raw
+                and '"fingerprint=1"' in raw):
+            if '"dpu-layers=1"' in raw:
+                hits += 1
+                continue
+            if '"dpu-layers=' in raw:
+                raise PatchError("board.toml: an unexpected dpu-layers value is already present")
+            old = '"fingerprint=1"'
+            raw = raw.replace(old, '"fingerprint=1", "dpu-layers=1"', 1)
+            lines[index] = raw
+            hits += 1
+    if hits != 1:
+        raise PatchError(
+            f"board.toml: expected one macOS kernel_args entry with gpu acd/ifpc and fingerprint, found {hits}"
+        )
+    return "".join(lines)
+
+
 def apply_patch(device_dir: Path, partition_gib: int, data_gib: int | None = None,
                 *, output: dict | None = None) -> dict:
     device_dir = device_dir.resolve()
@@ -299,6 +328,7 @@ def apply_patch(device_dir: Path, partition_gib: int, data_gib: int | None = Non
         data_gib,
     )
     board_text = enable_macos_gpu_power_args(board_text)
+    board_text = enable_dpu_layers_arg(board_text)
     root_text = patch_root_layout_text(root_layout_path.read_text())
 
     # Validate the patched TOML before writing either file.
@@ -324,6 +354,8 @@ def apply_patch(device_dir: Path, partition_gib: int, data_gib: int | None = Non
     for flag in ("gpu-acd=1", "gpu-ifpc=1"):
         if flag not in kernel_args:
             raise PatchError(f"patched macOS kernel_args is missing {flag}")
+    if "dpu-layers=1" not in kernel_args:
+        raise PatchError("patched macOS kernel_args is missing dpu-layers=1")
     if len(" ".join(kernel_args)) > 1000:
         raise PatchError("patched macOS kernel_args exceeds the 1000-byte boot argument limit")
 
