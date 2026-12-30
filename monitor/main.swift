@@ -544,6 +544,8 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
     private var cpuSymbolImage: NSImage?
     private var outsideClickMonitor: Any?
     private var resignActiveObserver: NSObjectProtocol?
+    private var statusRightClickMonitor: Any?
+    private var lastStatusMenuPresentedAt = Date.distantPast
 
     private var currentHeight: CGFloat {
         docked ? expandedHeight : (collapsed ? collapsedHeight : expandedHeight)
@@ -627,7 +629,9 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
             button.target = self
             button.action = #selector(statusItemClicked(_:))
             button.sendAction(on: [.leftMouseUp, .rightMouseUp])
+            installStatusRightClickMonitor()
         } else {
+            removeStatusRightClickMonitor()
             button.target = nil
             button.action = nil
             statusItem.menu = makeMenu()
@@ -666,17 +670,42 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
         let isRightClick = event?.type == .rightMouseUp
             || (event?.modifierFlags.contains(.control) ?? false)
         if isRightClick {
-            showStatusMenu()
+            if let button = statusItem.button {
+                showStatusMenu(from: button)
+            }
         } else {
             toggleDockedPanel()
         }
     }
 
-    private func showStatusMenu() {
-        guard statusItem != nil else { return }
-        statusItem.menu = makeMenu()
-        statusItem.button?.performClick(nil)
-        statusItem.menu = docked ? nil : makeMenu()
+    private func installStatusRightClickMonitor() {
+        removeStatusRightClickMonitor()
+        statusRightClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.rightMouseDown]) { [weak self] _ in
+            let location = NSEvent.mouseLocation
+            DispatchQueue.main.async {
+                guard let strongSelf = self,
+                      strongSelf.docked,
+                      let button = strongSelf.statusItem.button,
+                      let window = button.window,
+                      window.frame.contains(location) else { return }
+                strongSelf.showStatusMenu(from: button)
+            }
+        }
+    }
+
+    private func removeStatusRightClickMonitor() {
+        if let monitor = statusRightClickMonitor {
+            NSEvent.removeMonitor(monitor)
+            statusRightClickMonitor = nil
+        }
+    }
+
+    private func showStatusMenu(from button: NSStatusBarButton) {
+        let now = Date()
+        guard now.timeIntervalSince(lastStatusMenuPresentedAt) > 0.3 else { return }
+        lastStatusMenuPresentedAt = now
+        let menu = makeMenu()
+        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: button.bounds.height + 4), in: button)
     }
 
     private func makeMenu() -> NSMenu {
@@ -713,12 +742,25 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
         opacityItem.submenu = opacityMenu
         menu.addItem(opacityItem)
         menu.addItem(NSMenuItem.separator())
-        let limit80 = NSMenuItem(title: "启用 80% 充电上限", action: #selector(enableChargeLimit80(_:)), keyEquivalent: "")
-        limit80.target = self
-        menu.addItem(limit80)
-        let clearLimit = NSMenuItem(title: "恢复满充（不限充）", action: #selector(clearChargeLimit(_:)), keyEquivalent: "")
-        clearLimit.target = self
-        menu.addItem(clearLimit)
+        let currentLimit = sysctlInt("kern.unixnu_charge_limit") ?? 0
+        let chargeTitle = currentLimit > 0 ? "充电上限（当前 \(currentLimit)%）" : "充电上限（当前关闭）"
+        let chargeItem = NSMenuItem(title: chargeTitle, action: nil, keyEquivalent: "")
+        let chargeMenu = NSMenu(title: "充电上限")
+        let offItem = NSMenuItem(title: "关闭（恢复满充）", action: #selector(selectChargeLimit(_:)), keyEquivalent: "")
+        offItem.target = self
+        offItem.tag = 0
+        offItem.state = currentLimit == 0 ? .on : .off
+        chargeMenu.addItem(offItem)
+        chargeMenu.addItem(NSMenuItem.separator())
+        for value in stride(from: 60, through: 95, by: 5) {
+            let item = NSMenuItem(title: "\(value)%", action: #selector(selectChargeLimit(_:)), keyEquivalent: "")
+            item.target = self
+            item.tag = value
+            item.state = currentLimit == value ? .on : .off
+            chargeMenu.addItem(item)
+        }
+        chargeItem.submenu = chargeMenu
+        menu.addItem(chargeItem)
         menu.addItem(NSMenuItem.separator())
         let quit = NSMenuItem(title: "退出监控", action: #selector(quitApp(_:)), keyEquivalent: "")
         quit.target = self
@@ -937,20 +979,19 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
         alert.runModal()
     }
 
-    @objc private func enableChargeLimit80(_ sender: Any?) {
-        if sysctlInt("kern.unixnu_charge_limit") == 80 {
-            showAlert("80% 充电上限已启用", "当前电量达到约 80% 时会停止充电；需要时可从菜单选择“恢复满充（不限充）”。")
+    @objc private func selectChargeLimit(_ sender: Any?) {
+        guard let item = sender as? NSMenuItem else { return }
+        let value = item.tag
+        let current = sysctlInt("kern.unixnu_charge_limit") ?? 0
+        if value == current {
+            if value == 0 {
+                showAlert("当前未限制充电", "电池会正常充电至 100%。")
+            } else {
+                showAlert("\(value)% 充电上限已启用", "当前电量达到约 \(value)% 时会停止充电；需要时可从菜单的“充电上限”里恢复满充或换其它档位。")
+            }
             return
         }
-        applyChargeLimit(80)
-    }
-
-    @objc private func clearChargeLimit(_ sender: Any?) {
-        if sysctlInt("kern.unixnu_charge_limit") == 0 {
-            showAlert("当前未限制充电", "电池会正常充电至 100%。")
-            return
-        }
-        applyChargeLimit(0)
+        applyChargeLimit(value)
     }
 
     private func applyChargeLimit(_ value: Int) {
@@ -979,7 +1020,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
         if value == 0 {
             showAlert("已恢复满充", "充电上限已关闭，后台配置也已更新；重启后仍保持满充。")
         } else {
-            showAlert("已启用 80% 充电上限", "充电上限已写入后台配置；重启后会由 launchd 自动应用。")
+            showAlert("已启用 \(value)% 充电上限", "充电上限已写入后台配置；重启后会由 launchd 自动应用。")
         }
     }
 
@@ -999,6 +1040,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
     func applicationWillTerminate(_ notification: Notification) {
         timer?.invalidate()
         removeDockedDismissObservers()
+        removeStatusRightClickMonitor()
         UserDefaults.standard.set(collapsed, forKey: collapsedKey)
         UserDefaults.standard.set(opacityPercent, forKey: opacityKey)
         savePosition()
