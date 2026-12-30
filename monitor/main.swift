@@ -230,7 +230,7 @@ private final class MonitorView: NSView {
     override var isFlipped: Bool { true }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 
-    func refresh() {
+    func refresh(redraw: Bool = true) {
         let freqText = sysctlString("kern.unixnu_cpufreq") ?? ""
         if let parsed = parseCPUFreq(freqText) {
             if haveCPU, blockUsageSmooth.count == parsed.clusters.count {
@@ -259,7 +259,7 @@ private final class MonitorView: NSView {
         thermalAvailable = !thermal.isEmpty
         battery = parseBattery(sysctlString("kern.unixnu_charger_diag") ?? "")
         chargeLimitPercent = sysctlInt("kern.unixnu_charge_limit")
-        needsDisplay = true
+        if redraw { needsDisplay = true }
     }
 
     private func temperatureText(_ value: Double?) -> String {
@@ -699,6 +699,9 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
     private var cpuSymbolImage: NSImage?
     private var outsideClickMonitor: Any?
     private var resignActiveObserver: NSObjectProtocol?
+    private var lastStatusMode: Bool?
+    private var lastStatusTitle: String?
+    private var lastStatusToolTip: String?
 
     private var currentExpandedHeight: CGFloat {
         if monitorView != nil && monitorView.isShowingSettings { return settingsHeight }
@@ -748,9 +751,9 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
         restorePosition()
         monitorView.refresh()
 
-        let timer = Timer(timeInterval: 1.0, target: self, selector: #selector(tick),
+        let timer = Timer(timeInterval: 2.0, target: self, selector: #selector(tick),
                           userInfo: nil, repeats: true)
-        timer.tolerance = 0.1
+        timer.tolerance = 0.2
         RunLoop.main.add(timer, forMode: .common)
         self.timer = timer
 
@@ -765,8 +768,14 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
     }
 
     @objc private func tick() {
-        monitorView.refresh()
-        if docked { updateStatusItem() }
+        if docked {
+            // Keep the menu bar reading fresh even while the panel is hidden,
+            // but only redraw the panel when it is actually on screen.
+            monitorView.refresh(redraw: window.isVisible)
+            updateStatusItem()
+        } else if window.isVisible {
+            monitorView.refresh()
+        }
     }
 
     private func contentHeightDidChange() {
@@ -802,6 +811,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
                 cpuSymbolImage = image
                 button.image = image
                 button.imagePosition = .imageLeading
+                button.font = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .medium)
             } else {
                 button.title = "SYS"
             }
@@ -821,29 +831,47 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
 
     private func updateStatusItem() {
         guard let button = statusItem.button else { return }
+        let modeChanged = lastStatusMode != docked
         if docked {
-            button.imagePosition = .imageLeading
-            if let image = cpuSymbolImage {
-                button.image = image
-                button.title = " " + monitorView.statusBarTitle()
-            } else {
-                button.image = nil
-                button.title = "SYS " + monitorView.statusBarTitle()
+            if modeChanged {
+                if let image = cpuSymbolImage {
+                    button.image = image
+                    button.imagePosition = .imageLeading
+                } else {
+                    button.image = nil
+                    button.imagePosition = .imageLeading
+                }
             }
-            button.font = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .medium)
-            button.toolTip = monitorView.statusBarToolTip()
+            let title = cpuSymbolImage == nil
+                ? "SYS " + monitorView.statusBarTitle()
+                : " " + monitorView.statusBarTitle()
+            if modeChanged || title != lastStatusTitle {
+                button.title = title
+                lastStatusTitle = title
+            }
+            let tip = monitorView.statusBarToolTip()
+            if modeChanged || tip != lastStatusToolTip {
+                button.toolTip = tip
+                lastStatusToolTip = tip
+            }
         } else {
-            if let image = cpuSymbolImage {
-                button.image = image
-                button.imagePosition = .imageOnly
-                button.title = ""
-            } else {
-                button.image = nil
-                button.imagePosition = .imageLeading
-                button.title = "SYS"
+            if modeChanged {
+                if let image = cpuSymbolImage {
+                    button.image = image
+                    button.imagePosition = .imageOnly
+                    button.title = ""
+                    lastStatusTitle = ""
+                } else {
+                    button.image = nil
+                    button.imagePosition = .imageLeading
+                    button.title = "SYS"
+                    lastStatusTitle = "SYS"
+                }
+                button.toolTip = "Sheng 系统监控 · 点击显示 / 隐藏窗口"
+                lastStatusToolTip = "Sheng 系统监控 · 点击显示 / 隐藏窗口"
             }
-            button.toolTip = "Sheng 系统监控 · 点击显示 / 隐藏窗口"
         }
+        lastStatusMode = docked
     }
 
     @objc private func statusItemClicked(_ sender: Any?) {
@@ -890,6 +918,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
             window.makeKeyAndOrderFront(nil)
             NSApp.activate(ignoringOtherApps: true)
             window.orderFrontRegardless()
+            monitorView.refresh()
         }
     }
 
