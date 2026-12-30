@@ -19,7 +19,19 @@ apply_saved() {
     if ! valid_limit "$value"; then
         value=0
     fi
-    /usr/sbin/sysctl -w "kern.unixnu_charge_limit=$value" >/dev/null 2>&1 || true
+    # At boot this daemon can run before the kernel's charge-limit sysctl is
+    # registered.  Retry briefly; exit non-zero on failure so launchd's
+    # KeepAlive can try again later instead of silently staying off.
+    attempt=0
+    while [ "$attempt" -lt 30 ]; do
+        if /usr/sbin/sysctl -w "kern.unixnu_charge_limit=$value" >/dev/null 2>&1; then
+            return 0
+        fi
+        attempt=$((attempt + 1))
+        sleep 1
+    done
+    echo "sheng-charge-limit: could not apply $value (kern.unixnu_charge_limit unavailable)" >&2
+    return 1
 }
 
 case "${1:-apply}" in
@@ -38,10 +50,16 @@ case "${1:-apply}" in
         /bin/mkdir -p /var/db
         printf '%s\n' "$2" > "$CONFIG"
         /bin/chmod 0644 "$CONFIG"
-        /usr/sbin/sysctl -w "kern.unixnu_charge_limit=$2"
+        if ! /usr/sbin/sysctl -w "kern.unixnu_charge_limit=$2" >/dev/null 2>&1; then
+            echo "sheng-charge-limit: failed to set kern.unixnu_charge_limit=$2" >&2
+            exit 1
+        fi
         ;;
     status)
-        /usr/sbin/sysctl -n kern.unixnu_charge_limit 2>/dev/null || true
+        echo -n "runtime="
+        /usr/sbin/sysctl -n kern.unixnu_charge_limit 2>/dev/null || echo "unavailable"
+        echo -n "config="
+        if [ -r "$CONFIG" ]; then cat "$CONFIG"; else echo "missing"; fi
         ;;
     *)
         echo "usage: $0 {apply|set 0|60..95|status}" >&2
