@@ -180,9 +180,9 @@ private final class MonitorView: NSView {
                 blockUsageSmooth = parsed.clusters.map(\.usage)
                 totalUsage = parsed.total
             }
-            clusters = zip(parsed.clusters, blockUsageSmooth).map { reading, usage in
-                var updated = reading
-                updated.usage = usage
+            clusters = zip(parsed.clusters, blockUsageSmooth).map { pair in
+                var updated = pair.0
+                updated.usage = pair.1
                 return updated
             }
             haveCPU = true
@@ -258,7 +258,6 @@ private final class MonitorView: NSView {
 
         let titleFont = NSFont.systemFont(ofSize: 15, weight: .semibold)
         let smallFont = NSFont.systemFont(ofSize: 11, weight: .medium)
-        let smallMono = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular)
         let rowFont = NSFont.systemFont(ofSize: 12.5, weight: .semibold)
         let rowMono = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .regular)
         let smallMonoBold = NSFont.monospacedDigitSystemFont(ofSize: 12.5, weight: .semibold)
@@ -327,13 +326,13 @@ private final class MonitorView: NSView {
         if thermalAvailable {
             drawText("TSENS 实时读数", x: left, y: footerY, width: 180, height: 16,
                      font: smallFont, color: secondaryText)
+            drawText("拖动移动 · 右键菜单", x: right - 136, y: footerY, width: 136, height: 16,
+                     font: NSFont.systemFont(ofSize: 9.5, weight: .regular), color: secondaryText,
+                     alignment: .right)
         } else {
-            drawText("温度未启用：需要 thermal=1 启动镜像", x: left, y: footerY, width: width - 82, height: 16,
+            drawText("温度未启用：需要 thermal=1 启动镜像", x: left, y: footerY, width: width, height: 16,
                      font: smallFont, color: warnColor)
         }
-        drawText("拖动移动 · 右键菜单", x: right - 136, y: footerY, width: 136, height: 16,
-                 font: NSFont.systemFont(ofSize: 9.5, weight: .regular), color: secondaryText,
-                 alignment: .right)
     }
 
     override func mouseDown(with event: NSEvent) {
@@ -360,6 +359,11 @@ private final class MonitorView: NSView {
 
 // MARK: - application delegate
 
+private final class KeyableWindow: NSWindow {
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { true }
+}
+
 private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let windowWidth: CGFloat = 360
     private let windowHeight: CGFloat = 256
@@ -375,8 +379,8 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
         monitorView = MonitorView(frame: NSRect(x: 0, y: 0, width: windowWidth, height: windowHeight))
         monitorView.contextMenu = makeMenu()
 
-        window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: windowWidth, height: windowHeight),
-                          styleMask: [.borderless], backing: .buffered, defer: false)
+        window = KeyableWindow(contentRect: NSRect(x: 0, y: 0, width: windowWidth, height: windowHeight),
+                               styleMask: [.borderless], backing: .buffered, defer: false)
         window.contentView = monitorView
         window.isOpaque = false
         window.backgroundColor = .clear
@@ -494,8 +498,8 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
     }
 }
 
-let app = NSApplication.shared
-let delegate = AppDelegate()
+private let app = NSApplication.shared
+private let delegate = AppDelegate()
 app.delegate = delegate
 app.setActivationPolicy(.accessory)
 app.run()
