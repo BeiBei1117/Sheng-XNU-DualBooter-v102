@@ -1,5 +1,6 @@
 import AppKit
 import Darwin
+import Dispatch
 import Foundation
 
 // MARK: - sysctl helpers
@@ -169,6 +170,7 @@ private final class MonitorView: NSView {
     var contextMenu: NSMenu?
     var onToggleCollapse: (() -> Void)?
     var isCollapsed = false { didSet { needsDisplay = true } }
+    var opacityPercent = 40 { didSet { needsDisplay = true } }
 
     private var clusters: [ClusterReading] = []
     private var blockUsageSmooth: [Double] = []
@@ -183,11 +185,32 @@ private final class MonitorView: NSView {
     private var dragMoved = false
     private var clickEligible = false
 
-    private let primaryText = NSColor(srgbRed: 0.96, green: 0.97, blue: 1.0, alpha: 1.0)
-    private let secondaryText = NSColor(srgbRed: 0.78, green: 0.81, blue: 0.87, alpha: 1.0)
-    private let accent = NSColor(srgbRed: 0.36, green: 0.64, blue: 1.0, alpha: 1.0)
-    private let goodColor = NSColor(srgbRed: 0.40, green: 0.86, blue: 0.60, alpha: 1.0)
-    private let warnColor = NSColor(srgbRed: 0.98, green: 0.82, blue: 0.30, alpha: 1.0)
+    private var isOpaqueWhite: Bool { opacityPercent >= 100 }
+    private var primaryText: NSColor {
+        isOpaqueWhite
+            ? NSColor(srgbRed: 0.10, green: 0.11, blue: 0.13, alpha: 1.0)
+            : NSColor(srgbRed: 0.96, green: 0.97, blue: 1.0, alpha: 1.0)
+    }
+    private var secondaryText: NSColor {
+        isOpaqueWhite
+            ? NSColor(srgbRed: 0.34, green: 0.36, blue: 0.40, alpha: 1.0)
+            : NSColor(srgbRed: 0.78, green: 0.81, blue: 0.87, alpha: 1.0)
+    }
+    private var accent: NSColor {
+        isOpaqueWhite
+            ? NSColor(srgbRed: 0.05, green: 0.35, blue: 0.80, alpha: 1.0)
+            : NSColor(srgbRed: 0.36, green: 0.64, blue: 1.0, alpha: 1.0)
+    }
+    private var goodColor: NSColor {
+        isOpaqueWhite
+            ? NSColor(srgbRed: 0.05, green: 0.50, blue: 0.24, alpha: 1.0)
+            : NSColor(srgbRed: 0.40, green: 0.86, blue: 0.60, alpha: 1.0)
+    }
+    private var warnColor: NSColor {
+        isOpaqueWhite
+            ? NSColor(srgbRed: 0.72, green: 0.40, blue: 0.00, alpha: 1.0)
+            : NSColor(srgbRed: 0.98, green: 0.82, blue: 0.30, alpha: 1.0)
+    }
 
     override var isFlipped: Bool { true }
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
@@ -231,9 +254,21 @@ private final class MonitorView: NSView {
 
     private func temperatureColor(_ value: Double?) -> NSColor {
         guard let value = value else { return secondaryText }
-        if value >= 90 { return NSColor(srgbRed: 1.0, green: 0.36, blue: 0.30, alpha: 1.0) }
-        if value >= 80 { return NSColor(srgbRed: 1.0, green: 0.62, blue: 0.20, alpha: 1.0) }
-        if value >= 70 { return NSColor(srgbRed: 0.98, green: 0.82, blue: 0.30, alpha: 1.0) }
+        if value >= 90 {
+            return isOpaqueWhite
+                ? NSColor(srgbRed: 0.80, green: 0.15, blue: 0.12, alpha: 1.0)
+                : NSColor(srgbRed: 1.0, green: 0.36, blue: 0.30, alpha: 1.0)
+        }
+        if value >= 80 {
+            return isOpaqueWhite
+                ? NSColor(srgbRed: 0.83, green: 0.40, blue: 0.00, alpha: 1.0)
+                : NSColor(srgbRed: 1.0, green: 0.62, blue: 0.20, alpha: 1.0)
+        }
+        if value >= 70 {
+            return isOpaqueWhite
+                ? NSColor(srgbRed: 0.63, green: 0.45, blue: 0.00, alpha: 1.0)
+                : NSColor(srgbRed: 0.98, green: 0.82, blue: 0.30, alpha: 1.0)
+        }
         return goodColor
     }
 
@@ -259,7 +294,10 @@ private final class MonitorView: NSView {
                          fraction: Double, color: NSColor) {
         let track = NSBezierPath(roundedRect: NSRect(x: x, y: y, width: width, height: height),
                                  xRadius: height / 2.0, yRadius: height / 2.0)
-        NSColor(calibratedWhite: 1.0, alpha: 0.14).setFill()
+        let trackColor = isOpaqueWhite
+            ? NSColor(calibratedWhite: 0.0, alpha: 0.10)
+            : NSColor(calibratedWhite: 1.0, alpha: 0.14)
+        trackColor.setFill()
         track.fill()
         let clamped = min(max(fraction, 0.0), 1.0)
         guard clamped > 0.005 else { return }
@@ -299,9 +337,16 @@ private final class MonitorView: NSView {
         super.draw(dirtyRect)
         let card = bounds.insetBy(dx: 8, dy: 8)
         let cardPath = NSBezierPath(roundedRect: card, xRadius: 18, yRadius: 18)
-        NSColor(srgbRed: 0.07, green: 0.09, blue: 0.13, alpha: 0.62).setFill()
+        let alpha = CGFloat(max(10, min(100, opacityPercent))) / 100.0
+        let backgroundColor = isOpaqueWhite
+            ? NSColor.white
+            : NSColor(srgbRed: 0.07, green: 0.09, blue: 0.13, alpha: alpha)
+        backgroundColor.setFill()
         cardPath.fill()
-        NSColor(calibratedWhite: 1.0, alpha: 0.20).setStroke()
+        let borderColor = isOpaqueWhite
+            ? NSColor(calibratedWhite: 0.0, alpha: 0.15)
+            : NSColor(calibratedWhite: 1.0, alpha: 0.20)
+        borderColor.setStroke()
         cardPath.lineWidth = 1.0
         cardPath.stroke()
         if isCollapsed {
@@ -352,7 +397,10 @@ private final class MonitorView: NSView {
         let divider = NSBezierPath()
         divider.move(to: NSPoint(x: left, y: top + 164))
         divider.line(to: NSPoint(x: right, y: top + 164))
-        NSColor(calibratedWhite: 1.0, alpha: 0.10).setStroke()
+        let dividerColor = isOpaqueWhite
+            ? NSColor(calibratedWhite: 0.0, alpha: 0.12)
+            : NSColor(calibratedWhite: 1.0, alpha: 0.10)
+        dividerColor.setStroke()
         divider.lineWidth = 1.0
         divider.stroke()
 
@@ -426,6 +474,7 @@ private final class MonitorView: NSView {
         let dx = current.x - dragStartMouse.x
         let dy = current.y - dragStartMouse.y
         if abs(dx) > 2 || abs(dy) > 2 { dragMoved = true }
+        guard dragMoved else { return }
         window.setFrameOrigin(NSPoint(x: dragStartWindowOrigin.x + dx,
                                       y: dragStartWindowOrigin.y + dy))
     }
@@ -460,20 +509,26 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
     private let collapsedHeight: CGFloat = 92
     private let defaultsKey = "ShengMonitor.WindowFrame"
     private let collapsedKey = "ShengMonitor.Collapsed"
+    private let opacityKey = "ShengMonitor.Opacity"
 
     private var window: NSWindow!
     private var monitorView: MonitorView!
     private var statusItem: NSStatusItem!
     private var timer: Timer?
     private var collapsed = false
+    private var opacityPercent = 40
 
     private var currentHeight: CGFloat { collapsed ? collapsedHeight : expandedHeight }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
         collapsed = UserDefaults.standard.bool(forKey: collapsedKey)
+        if let savedOpacity = UserDefaults.standard.object(forKey: opacityKey) as? Int {
+            opacityPercent = max(10, min(100, savedOpacity))
+        }
         monitorView = MonitorView(frame: NSRect(x: 0, y: 0, width: windowWidth, height: currentHeight))
         monitorView.isCollapsed = collapsed
+        monitorView.opacityPercent = opacityPercent
         monitorView.onToggleCollapse = { [weak self] in self?.toggleCollapsed(nil) }
         monitorView.contextMenu = makeMenu()
 
@@ -531,6 +586,18 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
         let collapseItem = NSMenuItem(title: "折叠 / 展开小窗", action: #selector(toggleCollapsed(_:)), keyEquivalent: "")
         collapseItem.target = self
         menu.addItem(collapseItem)
+        let opacityItem = NSMenuItem(title: "不透明度（越高越实）", action: nil, keyEquivalent: "")
+        let opacityMenu = NSMenu(title: "不透明度")
+        for value in stride(from: 10, through: 100, by: 10) {
+            let title = value == 100 ? "100%（白底）" : "\(value)%"
+            let item = NSMenuItem(title: title, action: #selector(selectOpacity(_:)), keyEquivalent: "")
+            item.target = self
+            item.tag = value
+            item.state = (value == opacityPercent) ? .on : .off
+            opacityMenu.addItem(item)
+        }
+        opacityItem.submenu = opacityMenu
+        menu.addItem(opacityItem)
         menu.addItem(NSMenuItem.separator())
         let limit80 = NSMenuItem(title: "启用 80% 充电上限", action: #selector(enableChargeLimit80(_:)), keyEquivalent: "")
         limit80.target = self
@@ -602,6 +669,23 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
         monitorView.refresh()
         savePosition()
         window.orderFrontRegardless()
+    }
+
+    @objc private func selectOpacity(_ sender: Any?) {
+        guard let item = sender as? NSMenuItem else { return }
+        opacityPercent = max(10, min(100, item.tag))
+        UserDefaults.standard.set(opacityPercent, forKey: opacityKey)
+        monitorView.opacityPercent = opacityPercent
+        DispatchQueue.main.async { [weak self] in
+            self?.refreshMenus()
+        }
+    }
+
+    private func refreshMenus() {
+        monitorView.contextMenu = makeMenu()
+        if statusItem != nil {
+            statusItem.menu = makeMenu()
+        }
     }
 
     @objc private func resetPosition(_ sender: Any?) {
@@ -684,6 +768,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
     func applicationWillTerminate(_ notification: Notification) {
         timer?.invalidate()
         UserDefaults.standard.set(collapsed, forKey: collapsedKey)
+        UserDefaults.standard.set(opacityPercent, forKey: opacityKey)
         savePosition()
     }
 }
