@@ -167,6 +167,8 @@ private func parseBattery(_ text: String) -> BatteryReading? {
 
 private final class MonitorView: NSView {
     var contextMenu: NSMenu?
+    var onToggleCollapse: (() -> Void)?
+    var isCollapsed = false { didSet { needsDisplay = true } }
 
     private var clusters: [ClusterReading] = []
     private var blockUsageSmooth: [Double] = []
@@ -178,9 +180,11 @@ private final class MonitorView: NSView {
     private var chargeLimitPercent: Int?
     private var dragStartMouse = NSPoint.zero
     private var dragStartWindowOrigin = NSPoint.zero
+    private var dragMoved = false
+    private var clickEligible = false
 
     private let primaryText = NSColor(srgbRed: 0.96, green: 0.97, blue: 1.0, alpha: 1.0)
-    private let secondaryText = NSColor(srgbRed: 0.68, green: 0.72, blue: 0.80, alpha: 1.0)
+    private let secondaryText = NSColor(srgbRed: 0.78, green: 0.81, blue: 0.87, alpha: 1.0)
     private let accent = NSColor(srgbRed: 0.36, green: 0.64, blue: 1.0, alpha: 1.0)
     private let goodColor = NSColor(srgbRed: 0.40, green: 0.86, blue: 0.60, alpha: 1.0)
     private let warnColor = NSColor(srgbRed: 0.98, green: 0.82, blue: 0.30, alpha: 1.0)
@@ -233,6 +237,10 @@ private final class MonitorView: NSView {
         return goodColor
     }
 
+    private func maxCPUTemperature() -> Double? {
+        ["cpu0-2", "cpu3-6", "cpu7", "cpuss"].compactMap { thermal[$0] }.max()
+    }
+
     private func drawText(_ text: String, x: CGFloat, y: CGFloat, width: CGFloat, height: CGFloat,
                           font: NSFont, color: NSColor, alignment: NSTextAlignment = .left) {
         let style = NSMutableParagraphStyle()
@@ -262,15 +270,44 @@ private final class MonitorView: NSView {
         fill.fill()
     }
 
+    private func drawCollapsed(card: NSRect) {
+        let left = card.minX + 16
+        let right = card.maxX - 16
+        let width = right - left
+        let top = card.minY
+
+        let cpuText = haveCPU ? String(format: "CPU %.0f%%", totalUsage) : "CPU --"
+        drawText(cpuText, x: left, y: top + 9, width: 180, height: 30,
+                 font: NSFont.monospacedDigitSystemFont(ofSize: 22, weight: .bold),
+                 color: primaryText)
+        let cpuTemp = maxCPUTemperature()
+        drawText(temperatureText(cpuTemp), x: right - 104, y: top + 12, width: 104, height: 24,
+                 font: NSFont.monospacedDigitSystemFont(ofSize: 17, weight: .semibold),
+                 color: temperatureColor(cpuTemp), alignment: .right)
+
+        let gpuText = temperatureText(thermal["gpu"])
+        let percentText = battery?.percent.map { "\($0)%" } ?? "--"
+        drawText("GPU \(gpuText) · 电池 \(percentText)", x: left, y: top + 44, width: width - 78, height: 18,
+                 font: NSFont.systemFont(ofSize: 12.5, weight: .medium),
+                 color: secondaryText)
+        drawText("点击展开", x: right - 72, y: top + 44, width: 72, height: 18,
+                 font: NSFont.systemFont(ofSize: 10.5, weight: .medium),
+                 color: accent, alignment: .right)
+    }
+
     override func draw(_ dirtyRect: NSRect) {
         super.draw(dirtyRect)
         let card = bounds.insetBy(dx: 8, dy: 8)
         let cardPath = NSBezierPath(roundedRect: card, xRadius: 18, yRadius: 18)
-        NSColor(srgbRed: 0.07, green: 0.09, blue: 0.13, alpha: 0.94).setFill()
+        NSColor(srgbRed: 0.07, green: 0.09, blue: 0.13, alpha: 0.62).setFill()
         cardPath.fill()
-        NSColor(calibratedWhite: 1.0, alpha: 0.13).setStroke()
+        NSColor(calibratedWhite: 1.0, alpha: 0.20).setStroke()
         cardPath.lineWidth = 1.0
         cardPath.stroke()
+        if isCollapsed {
+            drawCollapsed(card: card)
+            return
+        }
 
         let left = card.minX + 14
         let right = card.maxX - 14
@@ -366,7 +403,7 @@ private final class MonitorView: NSView {
         if thermalAvailable {
             drawText("TSENS 实时读数", x: left, y: footerY, width: 180, height: 16,
                      font: smallFont, color: secondaryText)
-            drawText("拖动移动 · 右键菜单", x: right - 136, y: footerY, width: 136, height: 16,
+            drawText("单击折叠 · 拖动/右键", x: right - 155, y: footerY, width: 155, height: 16,
                      font: NSFont.systemFont(ofSize: 9.5, weight: .regular), color: secondaryText,
                      alignment: .right)
         } else {
@@ -379,13 +416,26 @@ private final class MonitorView: NSView {
         guard let window = window else { return }
         dragStartMouse = NSEvent.mouseLocation
         dragStartWindowOrigin = window.frame.origin
+        dragMoved = false
+        clickEligible = event.clickCount == 1
     }
 
     override func mouseDragged(with event: NSEvent) {
         guard let window = window else { return }
         let current = NSEvent.mouseLocation
-        window.setFrameOrigin(NSPoint(x: dragStartWindowOrigin.x + current.x - dragStartMouse.x,
-                                      y: dragStartWindowOrigin.y + current.y - dragStartMouse.y))
+        let dx = current.x - dragStartMouse.x
+        let dy = current.y - dragStartMouse.y
+        if abs(dx) > 2 || abs(dy) > 2 { dragMoved = true }
+        window.setFrameOrigin(NSPoint(x: dragStartWindowOrigin.x + dx,
+                                      y: dragStartWindowOrigin.y + dy))
+    }
+
+    override func mouseUp(with event: NSEvent) {
+        if clickEligible && !dragMoved {
+            onToggleCollapse?()
+        }
+        clickEligible = false
+        dragMoved = false
     }
 
     override func rightMouseDown(with event: NSEvent) {
@@ -406,20 +456,28 @@ private final class KeyableWindow: NSWindow {
 
 private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let windowWidth: CGFloat = 360
-    private let windowHeight: CGFloat = 280
+    private let expandedHeight: CGFloat = 280
+    private let collapsedHeight: CGFloat = 92
     private let defaultsKey = "ShengMonitor.WindowFrame"
+    private let collapsedKey = "ShengMonitor.Collapsed"
 
     private var window: NSWindow!
     private var monitorView: MonitorView!
     private var statusItem: NSStatusItem!
     private var timer: Timer?
+    private var collapsed = false
+
+    private var currentHeight: CGFloat { collapsed ? collapsedHeight : expandedHeight }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
-        monitorView = MonitorView(frame: NSRect(x: 0, y: 0, width: windowWidth, height: windowHeight))
+        collapsed = UserDefaults.standard.bool(forKey: collapsedKey)
+        monitorView = MonitorView(frame: NSRect(x: 0, y: 0, width: windowWidth, height: currentHeight))
+        monitorView.isCollapsed = collapsed
+        monitorView.onToggleCollapse = { [weak self] in self?.toggleCollapsed(nil) }
         monitorView.contextMenu = makeMenu()
 
-        window = KeyableWindow(contentRect: NSRect(x: 0, y: 0, width: windowWidth, height: windowHeight),
+        window = KeyableWindow(contentRect: NSRect(x: 0, y: 0, width: windowWidth, height: currentHeight),
                                styleMask: [.borderless], backing: .buffered, defer: false)
         window.contentView = monitorView
         window.isOpaque = false
@@ -470,6 +528,9 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
         let reset = NSMenuItem(title: "重置窗口位置", action: #selector(resetPosition(_:)), keyEquivalent: "")
         reset.target = self
         menu.addItem(reset)
+        let collapseItem = NSMenuItem(title: "折叠 / 展开小窗", action: #selector(toggleCollapsed(_:)), keyEquivalent: "")
+        collapseItem.target = self
+        menu.addItem(collapseItem)
         menu.addItem(NSMenuItem.separator())
         let limit80 = NSMenuItem(title: "启用 80% 充电上限", action: #selector(enableChargeLimit80(_:)), keyEquivalent: "")
         limit80.target = self
@@ -489,16 +550,21 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
             return NSPoint(x: 80, y: 80)
         }
         let visible = screen.visibleFrame
-        return NSPoint(x: visible.maxX - windowWidth - 24, y: visible.maxY - windowHeight - 24)
+        return NSPoint(x: visible.maxX - windowWidth - 24, y: visible.maxY - currentHeight - 24)
     }
 
     private func restorePosition() {
+        let size = NSSize(width: windowWidth, height: currentHeight)
         if let saved = UserDefaults.standard.string(forKey: defaultsKey) {
-            let frame = NSRectFromString(saved)
-            if frame.size == NSSize(width: windowWidth, height: windowHeight),
-               NSScreen.screens.contains(where: { $0.visibleFrame.intersects(frame) }) {
-                window.setFrameOrigin(frame.origin)
-                return
+            let oldFrame = NSRectFromString(saved)
+            if oldFrame.size.width > 0 && oldFrame.size.height > 0 {
+                let anchored = NSRect(x: oldFrame.maxX - size.width,
+                                      y: oldFrame.maxY - size.height,
+                                      width: size.width, height: size.height)
+                if NSScreen.screens.contains(where: { $0.visibleFrame.intersects(anchored) }) {
+                    window.setFrameOrigin(anchored.origin)
+                    return
+                }
             }
         }
         window.setFrameOrigin(defaultWindowOrigin())
@@ -516,6 +582,26 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
             NSApp.activate(ignoringOtherApps: true)
             window.orderFrontRegardless()
         }
+    }
+
+    @objc private func toggleCollapsed(_ sender: Any?) {
+        guard let window = window else { return }
+        collapsed.toggle()
+        UserDefaults.standard.set(collapsed, forKey: collapsedKey)
+        monitorView.isCollapsed = collapsed
+        let newSize = NSSize(width: windowWidth, height: currentHeight)
+        let oldFrame = window.frame
+        var origin = NSPoint(x: oldFrame.maxX - newSize.width,
+                             y: oldFrame.maxY - newSize.height)
+        var newFrame = NSRect(origin: origin, size: newSize)
+        if !NSScreen.screens.contains(where: { $0.visibleFrame.intersects(newFrame) }) {
+            origin = defaultWindowOrigin()
+            newFrame.origin = origin
+        }
+        window.setFrame(newFrame, display: true, animate: true)
+        monitorView.refresh()
+        savePosition()
+        window.orderFrontRegardless()
     }
 
     @objc private func resetPosition(_ sender: Any?) {
@@ -597,6 +683,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
 
     func applicationWillTerminate(_ notification: Notification) {
         timer?.invalidate()
+        UserDefaults.standard.set(collapsed, forKey: collapsedKey)
         savePosition()
     }
 }
