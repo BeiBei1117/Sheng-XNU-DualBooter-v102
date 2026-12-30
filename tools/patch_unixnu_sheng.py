@@ -308,6 +308,43 @@ def enable_thermal_monitor_args(text: str) -> str:
     return "".join(lines)
 
 
+def enable_power_defaults(device_dir: Path) -> None:
+    """Enable the verified build289 low-power switches in the kernel's built-in args.
+
+    The bootloader command line is already 990 of the 1000 allowed bytes, so
+    these switches go into PE_builtin_boot_args next to the other macOS
+    defaults.  The boot command line still wins for any explicit override.
+    """
+    path = device_dir / "package" / "BootWatchdogPolicy.c"
+    if not path.is_file():
+        raise PatchError(f"BootWatchdogPolicy.c missing: {path}")
+    text = path.read_text()
+    anchor = '" gpu-owned-coherent=1 gpu-bundle-system=1'
+    if text.count(anchor) != 1:
+        raise PatchError(
+            f"BootWatchdogPolicy.c: expected one macOS built-in args anchor, found {text.count(anchor)}"
+        )
+    existing = [
+        flag for flag in ("disp-standby=", "armcpu-psci-idle=", "native-ufs-ah8=", "wifi-aspm=")
+        if flag in text
+    ]
+    if existing:
+        raise PatchError(f"BootWatchdogPolicy.c already contains power arguments: {existing}")
+    replacement = (
+        '" disp-standby=3 armcpu-psci-idle=4 native-ufs-ah8=15 wifi-aspm=1 '
+        'gpu-owned-coherent=1 gpu-bundle-system=1'
+    )
+    patched = text.replace(anchor, replacement, 1)
+    for flag in ("disp-standby=3", "armcpu-psci-idle=4", "native-ufs-ah8=15", "wifi-aspm=1", "platform-sleep=1"):
+        if flag not in patched:
+            raise PatchError(f"BootWatchdogPolicy.c: power flag missing after patch: {flag}")
+    path.write_text(patched)
+    print(
+        "enabled sheng power defaults: disp-standby=3 armcpu-psci-idle=4 native-ufs-ah8=15 wifi-aspm=1",
+        flush=True,
+    )
+
+
 def apply_os404_battery_fix(device_dir: Path) -> None:
     """Apply the OS4.0.4.0.XNXCNMX battery-manager property-ID table (+1).
 
@@ -470,6 +507,7 @@ def apply_patch(device_dir: Path, partition_gib: int, data_gib: int | None = Non
     board_path.write_text(board_text)
     apply_bootreset_patch(device_dir)
     apply_os404_battery_fix(device_dir)
+    enable_power_defaults(device_dir)
     print("enabled sheng thermal monitor telemetry: thermal=1 thermal-ms=1000", flush=True)
 
     if output is not None:
