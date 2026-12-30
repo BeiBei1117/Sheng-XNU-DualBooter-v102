@@ -22,7 +22,7 @@ macOS 菜单栏/桌面悬浮监控小窗，面向小米平板 6S Pro（sheng / S
 
 ## 充电上限
 
-面板“设置”中的充电上限档位通过 `/usr/local/libexec/sheng-charge-limit` 写入 `kern.unixnu_charge_limit`（0=关闭，60–95），并把选择保存到 `/var/db/sheng-charge-limit`。安装器会安装一条仅允许该 helper 执行 `set` 的 sudoers 免密规则（`/etc/sudoers.d/local.sheng-charge-limit`），因此首次安装/更新时需输入一次管理员密码，之后在面板内切换档位不再提示。LaunchDaemon `local.sheng.charge-limit` 在开机时自动重新应用，因此重启后仍然有效。
+面板“设置”中的充电上限档位通过 `/usr/local/libexec/sheng-charge-limit` 写入 `kern.unixnu_charge_limit`（0=关闭，60–95），并把选择保存到 `/var/db/sheng-charge-limit`。安装器会安装一条仅允许该 helper 执行 `set` 的 sudoers 免密规则（`/etc/sudoers.d/local.sheng-charge-limit`），因此首次安装/更新时需输入一次管理员密码，之后在面板内切换档位不再提示。LaunchDaemon `local.sheng.charge-limit` 在开机时自动重新应用；如果内核 sysctl 尚未就绪，helper 会每秒重试（最多 30 次），失败时以非零状态退出，由 launchd 的 `KeepAlive/SuccessfulExit=false` 继续重试，因此重启后仍然有效。
 
 未运行新版 `monitor-install` 时，父目录中没有辅助程序，充电上限设置会提示先安装。辅助程序、配置和 LaunchAgent 可用 `monitor-uninstall` 移除。
 
