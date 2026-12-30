@@ -345,6 +345,37 @@ def enable_power_defaults(device_dir: Path) -> None:
     )
 
 
+def apply_ufs_log_window_guard(device_dir: Path) -> None:
+    """UFS-02: check reserve/partition bounds before unsigned subtraction.
+
+    native_ufs_log_open() currently computes partition - reserveBlocks()
+    without first proving reserve < partition, and derives an export window
+    with first - kExportBlocks without checking it cannot underflow.  On a
+    partition smaller than the configured reserve the overlap check wraps
+    around and the window can point outside the partition.
+    """
+    path = device_dir / "drivers" / "ShengUfs" / "NativeUfs.cpp"
+    if not path.is_file():
+        raise PatchError(f"NativeUfs.cpp missing: {path}")
+    text = path.read_text()
+    old = """    if (reserveBlocks () < kLogReserveBlocks + kExportBlocks) reason = "reserve too small for the log";
+    else if (partition - reserveBlocks () < imageBlocks + 1024) reason = "overlaps the root image";
+    else {
+      uint64_t first = gStoreGeometry.last + 1 - kLogReserveBlocks;"""
+    new = """    const uint64_t reserve = reserveBlocks ();
+    const uint64_t guard = imageBlocks + 1024;
+    if (reserve < kLogReserveBlocks + kExportBlocks) reason = "reserve too small for the log";
+    else if (reserve >= partition) reason = "reserve covers the partition";
+    else if (partition - reserve < guard) reason = "overlaps the root image";
+    else if (partition < kLogReserveBlocks + kExportBlocks || gStoreGeometry.last + 1 < kExportBlocks) reason = "log window outside the partition";
+    else {
+      uint64_t first = gStoreGeometry.last + 1 - kLogReserveBlocks;"""
+    if text.count(old) != 1:
+        raise PatchError(f"UFS-02: expected one log_open block in NativeUfs.cpp, found {text.count(old)}")
+    path.write_text(text.replace(old, new, 1))
+    print("applied UFS-02 log window underflow guard", flush=True)
+
+
 def apply_os404_battery_fix(device_dir: Path) -> None:
     """Apply the OS4.0.4.0.XNXCNMX battery-manager property-ID table (+1).
 
@@ -508,6 +539,7 @@ def apply_patch(device_dir: Path, partition_gib: int, data_gib: int | None = Non
     apply_bootreset_patch(device_dir)
     apply_os404_battery_fix(device_dir)
     enable_power_defaults(device_dir)
+    apply_ufs_log_window_guard(device_dir)
     print("enabled sheng thermal monitor telemetry: thermal=1 thermal-ms=1000", flush=True)
 
     if output is not None:
