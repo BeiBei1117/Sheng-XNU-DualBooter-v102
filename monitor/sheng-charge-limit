@@ -1,0 +1,50 @@
+#!/bin/sh
+# Root helper for the sheng battery charge limit. The app calls "set" with
+# administrator privileges; launchd calls "apply" at boot so the choice persists.
+set -u
+CONFIG="/var/db/sheng-charge-limit"
+
+valid_limit() {
+    case "$1" in
+        0|6[0-9]|7[0-9]|8[0-9]|9[0-5]) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+apply_saved() {
+    value=0
+    if [ -r "$CONFIG" ]; then
+        read -r value < "$CONFIG" || value=0
+    fi
+    if ! valid_limit "$value"; then
+        value=0
+    fi
+    /usr/sbin/sysctl -w "kern.unixnu_charge_limit=$value" >/dev/null 2>&1 || true
+}
+
+case "${1:-apply}" in
+    apply)
+        apply_saved
+        ;;
+    set)
+        if [ "$#" -ne 2 ]; then
+            echo "usage: $0 set 0|60..95" >&2
+            exit 2
+        fi
+        if ! valid_limit "$2"; then
+            echo "invalid charge limit: $2" >&2
+            exit 2
+        fi
+        /bin/mkdir -p /var/db
+        printf '%s\n' "$2" > "$CONFIG"
+        /bin/chmod 0644 "$CONFIG"
+        /usr/sbin/sysctl -w "kern.unixnu_charge_limit=$2"
+        ;;
+    status)
+        /usr/sbin/sysctl -n kern.unixnu_charge_limit 2>/dev/null || true
+        ;;
+    *)
+        echo "usage: $0 {apply|set 0|60..95|status}" >&2
+        exit 2
+        ;;
+esac

@@ -12,14 +12,17 @@ concurrency:
 
 jobs:
   build:
-    runs-on: macos-26
+    runs-on: macos-26-intel
     timeout-minutes: 20
     steps:
       - name: Check out source
         uses: actions/checkout@v4
 
-      - name: Validate Info.plist
-        run: plutil -lint monitor/Info.plist
+      - name: Validate plist and helper
+        run: |
+          plutil -lint monitor/Info.plist
+          plutil -lint monitor/local.sheng.charge-limit.plist
+          sh -n monitor/sheng-charge-limit
 
       - name: Build arm64 desktop monitor app
         run: |
@@ -30,9 +33,12 @@ jobs:
             -target arm64-apple-macos13.0 \
             -framework AppKit -framework Foundation \
             monitor/main.swift -o ShengMonitor
-          mkdir -p dist/ShengMonitor.app/Contents/MacOS
+          mkdir -p dist/ShengMonitor.app/Contents/MacOS dist/ShengMonitor.app/Contents/Resources
           cp ShengMonitor dist/ShengMonitor.app/Contents/MacOS/ShengMonitor
           cp monitor/Info.plist dist/ShengMonitor.app/Contents/Info.plist
+          cp monitor/sheng-charge-limit dist/ShengMonitor.app/Contents/Resources/sheng-charge-limit
+          cp monitor/local.sheng.charge-limit.plist dist/ShengMonitor.app/Contents/Resources/local.sheng.charge-limit.plist
+          chmod +x dist/ShengMonitor.app/Contents/Resources/sheng-charge-limit
           codesign --force --sign - dist/ShengMonitor.app
           codesign --verify --strict --verbose=2 dist/ShengMonitor.app
           ditto -c -k --sequesterRsrc --keepParent dist/ShengMonitor.app dist/ShengMonitor.zip

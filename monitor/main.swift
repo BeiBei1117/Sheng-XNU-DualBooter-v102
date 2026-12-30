@@ -12,6 +12,13 @@ private func sysctlString(_ name: String) -> String? {
     return String(cString: buffer)
 }
 
+private func sysctlInt(_ name: String) -> Int? {
+    var value: Int32 = 0
+    var size = MemoryLayout<Int32>.size
+    if sysctlbyname(name, &value, &size, nil, 0) != 0 { return nil }
+    return Int(value)
+}
+
 private func expandCPUList(_ spec: String) -> [Int] {
     var result: [Int] = []
     for part in spec.split(separator: ",") {
@@ -37,6 +44,8 @@ private struct BatteryReading {
     let temperatureC: Double?
     let chargeText: String
     let charging: Bool
+    let healthPercent: Int?
+    let cycleCount: Int?
 }
 
 private func parseCPUFreq(_ text: String) -> (clusters: [ClusterReading], total: Double)? {
@@ -140,8 +149,18 @@ private func parseBattery(_ text: String) -> BatteryReading? {
     } else {
         chargeText = "未充电"
     }
+    let cycleCount = fields["cycles"].flatMap { Int($0) }
+    let fullCapacity = fields["full"].flatMap { Double($0) } ?? 0
+    let designCapacity = fields["design"].flatMap { Double($0) } ?? 0
+    let healthPercent: Int?
+    if designCapacity > 0 && fullCapacity > 0 {
+        healthPercent = max(0, min(100, Int((fullCapacity / designCapacity * 100.0).rounded())))
+    } else {
+        healthPercent = nil
+    }
     return BatteryReading(percent: percent, temperatureC: temperature,
-                          chargeText: chargeText, charging: charging)
+                          chargeText: chargeText, charging: charging,
+                          healthPercent: healthPercent, cycleCount: cycleCount)
 }
 
 // MARK: - custom drawn widget view
@@ -156,6 +175,7 @@ private final class MonitorView: NSView {
     private var thermal: [String: Double] = [:]
     private var thermalAvailable = false
     private var battery: BatteryReading?
+    private var chargeLimitPercent: Int?
     private var dragStartMouse = NSPoint.zero
     private var dragStartWindowOrigin = NSPoint.zero
 
@@ -196,6 +216,7 @@ private final class MonitorView: NSView {
         thermal = parseThermal(displayText)
         thermalAvailable = !thermal.isEmpty
         battery = parseBattery(sysctlString("kern.unixnu_charger_diag") ?? "")
+        chargeLimitPercent = sysctlInt("kern.unixnu_charge_limit")
         needsDisplay = true
     }
 
@@ -308,10 +329,13 @@ private final class MonitorView: NSView {
         let batteryY = top + 197
         if let battery = battery {
             let percentText = battery.percent.map { "\($0)%" } ?? "--"
-            let leftText = "电池 \(percentText) · \(battery.chargeText)"
+            let limit = chargeLimitPercent ?? 0
+            let atLimit = limit > 0 && (battery.percent ?? 0) >= limit && !battery.charging
+            let statusText = atLimit ? "已达上限 \(limit)%" : battery.chargeText
+            let leftText = "电池 \(percentText) · \(statusText)"
             drawText(leftText, x: left, y: batteryY, width: 238, height: 20,
                      font: NSFont.systemFont(ofSize: 12, weight: .medium),
-                     color: battery.charging ? goodColor : primaryText)
+                     color: (battery.charging && !atLimit) ? goodColor : primaryText)
             drawText(temperatureText(battery.temperatureC), x: right - 64, y: batteryY,
                      width: 64, height: 20, font: smallMonoBold,
                      color: temperatureColor(battery.temperatureC), alignment: .right)
@@ -322,7 +346,23 @@ private final class MonitorView: NSView {
                      font: smallMonoBold, color: secondaryText, alignment: .right)
         }
 
-        let footerY = top + 221
+        let healthY = top + 221
+        var healthParts: [String] = []
+        if let battery = battery {
+            if let health = battery.healthPercent { healthParts.append("健康 \(health)%") }
+            if let cycles = battery.cycleCount { healthParts.append("循环 \(cycles) 次") }
+        } else {
+            healthParts.append("电池健康 --")
+        }
+        if let limit = chargeLimitPercent {
+            healthParts.append(limit > 0 ? "上限 \(limit)%" : "上限关闭")
+        } else {
+            healthParts.append("上限 --")
+        }
+        drawText(healthParts.joined(separator: " · "), x: left, y: healthY, width: width - 4, height: 18,
+                 font: smallFont, color: secondaryText)
+
+        let footerY = top + 243
         if thermalAvailable {
             drawText("TSENS 实时读数", x: left, y: footerY, width: 180, height: 16,
                      font: smallFont, color: secondaryText)
@@ -366,7 +406,7 @@ private final class KeyableWindow: NSWindow {
 
 private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let windowWidth: CGFloat = 360
-    private let windowHeight: CGFloat = 256
+    private let windowHeight: CGFloat = 280
     private let defaultsKey = "ShengMonitor.WindowFrame"
 
     private var window: NSWindow!
@@ -431,6 +471,13 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
         reset.target = self
         menu.addItem(reset)
         menu.addItem(NSMenuItem.separator())
+        let limit80 = NSMenuItem(title: "启用 80% 充电上限", action: #selector(enableChargeLimit80(_:)), keyEquivalent: "")
+        limit80.target = self
+        menu.addItem(limit80)
+        let clearLimit = NSMenuItem(title: "恢复满充（不限充）", action: #selector(clearChargeLimit(_:)), keyEquivalent: "")
+        clearLimit.target = self
+        menu.addItem(clearLimit)
+        menu.addItem(NSMenuItem.separator())
         let quit = NSMenuItem(title: "退出监控", action: #selector(quitApp(_:)), keyEquivalent: "")
         quit.target = self
         menu.addItem(quit)
@@ -477,6 +524,62 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
         window.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
         window.orderFrontRegardless()
+    }
+
+    private func showAlert(_ title: String, _ detail: String) {
+        NSApp.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.messageText = title
+        alert.informativeText = detail
+        alert.alertStyle = .informational
+        alert.addButton(withTitle: "好")
+        alert.runModal()
+    }
+
+    @objc private func enableChargeLimit80(_ sender: Any?) {
+        if sysctlInt("kern.unixnu_charge_limit") == 80 {
+            showAlert("80% 充电上限已启用", "当前电量达到约 80% 时会停止充电；需要时可从菜单选择“恢复满充（不限充）”。")
+            return
+        }
+        applyChargeLimit(80)
+    }
+
+    @objc private func clearChargeLimit(_ sender: Any?) {
+        if sysctlInt("kern.unixnu_charge_limit") == 0 {
+            showAlert("当前未限制充电", "电池会正常充电至 100%。")
+            return
+        }
+        applyChargeLimit(0)
+    }
+
+    private func applyChargeLimit(_ value: Int) {
+        let helperPath = "/usr/local/libexec/sheng-charge-limit"
+        guard FileManager.default.isExecutableFile(atPath: helperPath) else {
+            showAlert("尚未安装充电控制组件", "请重新运行 monitor-install 安装脚本；它会安装辅助程序并启用开机自动应用。")
+            return
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        let source = "do shell script \"/usr/local/libexec/sheng-charge-limit set \(value)\" with administrator privileges"
+        guard let script = NSAppleScript(source: source) else {
+            showAlert("无法启动授权", "系统无法创建 AppleScript。")
+            return
+        }
+        var errorInfo: NSDictionary?
+        _ = script.executeAndReturnError(&errorInfo)
+        if let errorInfo = errorInfo {
+            let number = (errorInfo["NSAppleScriptErrorNumber"] as? Int) ?? 0
+            if number != -128 {
+                let detail = (errorInfo["NSAppleScriptErrorMessage"] as? String) ?? "未知错误"
+                showAlert("设置充电上限失败", detail)
+            }
+            return
+        }
+        monitorView.refresh()
+        if value == 0 {
+            showAlert("已恢复满充", "充电上限已关闭，后台配置也已更新；重启后仍保持满充。")
+        } else {
+            showAlert("已启用 80% 充电上限", "充电上限已写入后台配置；重启后会由 launchd 自动应用。")
+        }
     }
 
     @objc private func quitApp(_ sender: Any?) {
