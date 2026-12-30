@@ -169,9 +169,16 @@ private func parseBattery(_ text: String) -> BatteryReading? {
 private final class MonitorView: NSView {
     var contextMenu: NSMenu?
     var onToggleCollapse: (() -> Void)?
+    var onContentHeightChanged: (() -> Void)?
+    var onSelectChargeLimit: ((Int) -> Void)?
+    var onSelectOpacity: ((Int) -> Void)?
+    var onSelectDockedMode: ((Bool) -> Void)?
+    var onResetPosition: (() -> Void)?
+    var onQuit: (() -> Void)?
     var isCollapsed = false { didSet { needsDisplay = true } }
     var opacityPercent = 40 { didSet { needsDisplay = true } }
     var isDocked = false
+    var isShowingSettings = false { didSet { needsDisplay = true } }
 
     private var clusters: [ClusterReading] = []
     private var blockUsageSmooth: [Double] = []
@@ -185,6 +192,14 @@ private final class MonitorView: NSView {
     private var dragStartWindowOrigin = NSPoint.zero
     private var dragMoved = false
     private var clickEligible = false
+    private var pendingControlAction: (() -> Void)?
+    private var headerButtonRect = NSRect.zero
+    private var chargeChipRects: [(value: Int, rect: NSRect)] = []
+    private var opacityChipRects: [(value: Int, rect: NSRect)] = []
+    private var dockChipRect = NSRect.zero
+    private var floatChipRect = NSRect.zero
+    private var resetRect = NSRect.zero
+    private var quitRect = NSRect.zero
 
     private var isOpaqueWhite: Bool { opacityPercent >= 100 }
     private var primaryText: NSColor {
@@ -328,6 +343,102 @@ private final class MonitorView: NSView {
         fill.fill()
     }
 
+    private func drawHeaderButton(title: String, x: CGFloat, y: CGFloat) -> NSRect {
+        let rect = NSRect(x: x, y: y, width: 60, height: 24)
+        let path = NSBezierPath(roundedRect: rect, xRadius: 12, yRadius: 12)
+        accent.setFill()
+        path.fill()
+        drawText(title, x: rect.minX + 4, y: rect.minY + 4, width: rect.width - 8, height: 16,
+                 font: NSFont.systemFont(ofSize: 11, weight: .semibold),
+                 color: NSColor.white, alignment: .center)
+        return rect
+    }
+
+    private func drawChip(title: String, rect: NSRect, selected: Bool) {
+        let path = NSBezierPath(roundedRect: rect, xRadius: 8, yRadius: 8)
+        if selected {
+            accent.setFill()
+            path.fill()
+        } else {
+            let fill = isOpaqueWhite
+                ? NSColor(calibratedWhite: 0.0, alpha: 0.06)
+                : NSColor(calibratedWhite: 1.0, alpha: 0.10)
+            fill.setFill()
+            path.fill()
+            let stroke = isOpaqueWhite
+                ? NSColor(calibratedWhite: 0.0, alpha: 0.12)
+                : NSColor(calibratedWhite: 1.0, alpha: 0.16)
+            stroke.setStroke()
+            path.lineWidth = 1.0
+            path.stroke()
+        }
+        drawText(title, x: rect.minX + 2, y: rect.minY + 5, width: rect.width - 4, height: 20,
+                 font: NSFont.systemFont(ofSize: 12, weight: selected ? .semibold : .medium),
+                 color: selected ? NSColor.white : primaryText, alignment: .center)
+    }
+
+    private func drawSettings(card: NSRect) {
+        let left = card.minX + 14
+        let right = card.maxX - 14
+        let width = right - left
+        let top = card.minY
+        let sectionFont = NSFont.systemFont(ofSize: 12, weight: .semibold)
+        let hintFont = NSFont.systemFont(ofSize: 10, weight: .regular)
+
+        drawText("设置", x: left, y: top + 11, width: 160, height: 22,
+                 font: NSFont.systemFont(ofSize: 15, weight: .semibold), color: primaryText)
+        headerButtonRect = drawHeaderButton(title: "返回", x: right - 60, y: top + 8)
+
+        let currentLimit = chargeLimitPercent ?? 0
+        let chargeLabel = currentLimit > 0 ? "充电上限（当前 \(currentLimit)%）" : "充电上限（当前关闭）"
+        drawText(chargeLabel, x: left, y: top + 44, width: width, height: 18,
+                 font: sectionFont, color: primaryText)
+        let chipWidth: CGFloat = 56
+        let chipHeight: CGFloat = 28
+        let gap: CGFloat = 8
+        let chargeValues = [0, 60, 65, 70, 75, 80, 85, 90, 95]
+        for (index, value) in chargeValues.enumerated() {
+            let row = index / 5
+            let col = index % 5
+            let rect = NSRect(x: left + CGFloat(col) * (chipWidth + gap),
+                              y: top + 68 + CGFloat(row) * (chipHeight + 6),
+                              width: chipWidth, height: chipHeight)
+            drawChip(title: value == 0 ? "关闭" : "\(value)%", rect: rect, selected: value == currentLimit)
+            chargeChipRects.append((value: value, rect: rect))
+        }
+
+        drawText("不透明度（100% 白底）", x: left, y: top + 146, width: width, height: 18,
+                 font: sectionFont, color: primaryText)
+        for (index, value) in stride(from: 10, through: 100, by: 10).enumerated() {
+            let row = index / 5
+            let col = index % 5
+            let rect = NSRect(x: left + CGFloat(col) * (chipWidth + gap),
+                              y: top + 170 + CGFloat(row) * (chipHeight + 6),
+                              width: chipWidth, height: chipHeight)
+            let title = value == 100 ? "白底" : "\(value)%"
+            drawChip(title: title, rect: rect, selected: value == opacityPercent)
+            opacityChipRects.append((value: value, rect: rect))
+        }
+
+        drawText("窗口模式", x: left, y: top + 246, width: width, height: 18,
+                 font: sectionFont, color: primaryText)
+        let modeWidth = (width - 10) / 2
+        dockChipRect = NSRect(x: left, y: top + 266, width: modeWidth, height: 28)
+        floatChipRect = NSRect(x: left + modeWidth + 10, y: top + 266, width: modeWidth, height: 28)
+        drawChip(title: "停靠到状态栏", rect: dockChipRect, selected: isDocked)
+        drawChip(title: "桌面悬浮窗", rect: floatChipRect, selected: !isDocked)
+
+        if !isDocked {
+            resetRect = NSRect(x: left, y: top + 310, width: 112, height: 28)
+            drawChip(title: "重置位置", rect: resetRect, selected: false)
+        } else {
+            drawText("点击菜单栏可收起面板", x: left, y: top + 316, width: 160, height: 16,
+                     font: hintFont, color: secondaryText)
+        }
+        quitRect = NSRect(x: right - 92, y: top + 310, width: 92, height: 28)
+        drawChip(title: "退出监控", rect: quitRect, selected: false)
+    }
+
     private func drawCollapsed(card: NSRect) {
         let left = card.minX + 16
         let right = card.maxX - 16
@@ -355,6 +466,13 @@ private final class MonitorView: NSView {
 
     override func draw(_ dirtyRect: NSRect) {
         super.draw(dirtyRect)
+        headerButtonRect = .zero
+        chargeChipRects.removeAll()
+        opacityChipRects.removeAll()
+        dockChipRect = .zero
+        floatChipRect = .zero
+        resetRect = .zero
+        quitRect = .zero
         let card = bounds.insetBy(dx: 8, dy: 8)
         let cardPath = NSBezierPath(roundedRect: card, xRadius: 18, yRadius: 18)
         let alpha = CGFloat(max(10, min(100, opacityPercent))) / 100.0
@@ -373,6 +491,10 @@ private final class MonitorView: NSView {
             drawCollapsed(card: card)
             return
         }
+        if isShowingSettings {
+            drawSettings(card: card)
+            return
+        }
 
         let left = card.minX + 14
         let right = card.maxX - 14
@@ -387,10 +509,7 @@ private final class MonitorView: NSView {
 
         drawText("系统监控", x: left, y: top + 11, width: 160, height: 22,
                  font: titleFont, color: primaryText)
-        let statusText = thermalAvailable ? "● 温度在线" : "● 温度未启用"
-        drawText(statusText, x: right - 130, y: top + 14, width: 130, height: 18,
-                 font: NSFont.systemFont(ofSize: 10.5, weight: .medium),
-                 color: thermalAvailable ? goodColor : warnColor, alignment: .right)
+        headerButtonRect = drawHeaderButton(title: "设置", x: right - 60, y: top + 8)
 
         let cpuText = haveCPU ? String(format: "%.0f%%", totalUsage) : "--"
         drawText(cpuText, x: left, y: top + 34, width: 140, height: 50,
@@ -471,8 +590,8 @@ private final class MonitorView: NSView {
         if thermalAvailable {
             drawText("TSENS 实时读数", x: left, y: footerY, width: 180, height: 16,
                      font: smallFont, color: secondaryText)
-            let footerHint = isDocked ? "点击菜单栏收起 · 右键菜单" : "单击折叠 · 拖动/右键"
-            drawText(footerHint, x: right - 200, y: footerY, width: 200, height: 16,
+            let footerHint = isDocked ? "点击菜单栏收起" : "单击折叠 · 拖动移动"
+            drawText(footerHint, x: right - 150, y: footerY, width: 150, height: 16,
                      font: NSFont.systemFont(ofSize: 9.5, weight: .regular), color: secondaryText,
                      alignment: .right)
         } else {
@@ -481,17 +600,53 @@ private final class MonitorView: NSView {
         }
     }
 
+    private func toggleSettings() {
+        isShowingSettings.toggle()
+        onContentHeightChanged?()
+    }
+
+    private func controlAction(at point: NSPoint) -> (() -> Void)? {
+        guard !isCollapsed else { return nil }
+        if headerButtonRect.contains(point) {
+            return { [weak self] in self?.toggleSettings() }
+        }
+        guard isShowingSettings else { return nil }
+        for entry in chargeChipRects where entry.rect.contains(point) {
+            let value = entry.value
+            return { [weak self] in self?.onSelectChargeLimit?(value) }
+        }
+        for entry in opacityChipRects where entry.rect.contains(point) {
+            let value = entry.value
+            return { [weak self] in self?.onSelectOpacity?(value) }
+        }
+        if dockChipRect.contains(point) {
+            return { [weak self] in self?.onSelectDockedMode?(true) }
+        }
+        if floatChipRect.contains(point) {
+            return { [weak self] in self?.onSelectDockedMode?(false) }
+        }
+        if resetRect.contains(point) {
+            return { [weak self] in self?.onResetPosition?() }
+        }
+        if quitRect.contains(point) {
+            return { [weak self] in self?.onQuit?() }
+        }
+        return nil
+    }
+
     override func mouseDown(with event: NSEvent) {
         guard let window = window else { return }
         dragStartMouse = NSEvent.mouseLocation
         dragStartWindowOrigin = window.frame.origin
         dragMoved = false
         clickEligible = event.clickCount == 1
+        pendingControlAction = controlAction(at: convert(event.locationInWindow, from: nil))
+        if pendingControlAction != nil { clickEligible = false }
     }
 
     override func mouseDragged(with event: NSEvent) {
         guard let window = window else { return }
-        guard !isDocked else { return }
+        guard !isDocked, pendingControlAction == nil else { return }
         let current = NSEvent.mouseLocation
         let dx = current.x - dragStartMouse.x
         let dy = current.y - dragStartMouse.y
@@ -502,6 +657,13 @@ private final class MonitorView: NSView {
     }
 
     override func mouseUp(with event: NSEvent) {
+        if let action = pendingControlAction {
+            pendingControlAction = nil
+            clickEligible = false
+            dragMoved = false
+            action()
+            return
+        }
         if clickEligible && !dragMoved {
             onToggleCollapse?()
         }
@@ -528,6 +690,7 @@ private final class KeyableWindow: NSWindow {
 private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     private let windowWidth: CGFloat = 360
     private let expandedHeight: CGFloat = 280
+    private let settingsHeight: CGFloat = 372
     private let collapsedHeight: CGFloat = 92
     private let defaultsKey = "ShengMonitor.WindowFrame"
     private let collapsedKey = "ShengMonitor.Collapsed"
@@ -547,8 +710,14 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
     private var statusRightClickMonitor: Any?
     private var lastStatusMenuPresentedAt = Date.distantPast
 
+    private var currentExpandedHeight: CGFloat {
+        if monitorView != nil && monitorView.isShowingSettings { return settingsHeight }
+        return expandedHeight
+    }
+
     private var currentHeight: CGFloat {
-        docked ? expandedHeight : (collapsed ? collapsedHeight : expandedHeight)
+        if docked { return currentExpandedHeight }
+        return collapsed ? collapsedHeight : currentExpandedHeight
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -564,6 +733,12 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
         monitorView.isCollapsed = docked ? false : collapsed
         monitorView.isDocked = docked
         monitorView.opacityPercent = opacityPercent
+        monitorView.onContentHeightChanged = { [weak self] in self?.contentHeightDidChange() }
+        monitorView.onSelectChargeLimit = { [weak self] value in self?.selectChargeLimitValue(value) }
+        monitorView.onSelectOpacity = { [weak self] value in self?.setOpacityValue(value) }
+        monitorView.onSelectDockedMode = { [weak self] value in self?.setDockedMode(value) }
+        monitorView.onResetPosition = { [weak self] in self?.resetPosition(nil) }
+        monitorView.onQuit = { [weak self] in self?.quitApp(nil) }
         if docked {
             monitorView.onToggleCollapse = nil
         } else {
@@ -604,6 +779,32 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
     @objc private func tick() {
         monitorView.refresh()
         if docked { updateStatusItem() }
+    }
+
+    private func contentHeightDidChange() {
+        guard let window = window else { return }
+        let newSize = NSSize(width: windowWidth, height: currentHeight)
+        let oldFrame = window.frame
+        if docked {
+            guard window.isVisible else { return }
+            var origin = NSPoint(x: oldFrame.minX, y: oldFrame.maxY - newSize.height)
+            if let visible = (window.screen ?? NSScreen.main)?.visibleFrame,
+               origin.y < visible.minY + 8 {
+                origin.y = visible.minY + 8
+            }
+            window.setFrame(NSRect(origin: origin, size: newSize), display: true, animate: false)
+        } else {
+            guard !collapsed else { return }
+            var origin = NSPoint(x: oldFrame.maxX - newSize.width, y: oldFrame.maxY - newSize.height)
+            var newFrame = NSRect(origin: origin, size: newSize)
+            if !NSScreen.screens.contains(where: { $0.visibleFrame.intersects(newFrame) }) {
+                origin = defaultWindowOrigin()
+                newFrame.origin = origin
+            }
+            window.setFrame(newFrame, display: true, animate: false)
+            savePosition()
+        }
+        monitorView.needsDisplay = true
     }
 
     private func setupStatusItem() {
@@ -814,6 +1015,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
     @objc private func toggleCollapsed(_ sender: Any?) {
         guard let window = window else { return }
         guard !docked else { return }
+        monitorView.isShowingSettings = false
         collapsed.toggle()
         UserDefaults.standard.set(collapsed, forKey: collapsedKey)
         monitorView.isCollapsed = collapsed
@@ -849,6 +1051,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
             UserDefaults.standard.set(true, forKey: dockedKey)
             monitorView.isDocked = true
             monitorView.isCollapsed = false
+            monitorView.isShowingSettings = false
             monitorView.onToggleCollapse = nil
             window.orderOut(nil)
             configureStatusItem()
@@ -859,6 +1062,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
             docked = false
             UserDefaults.standard.set(false, forKey: dockedKey)
             monitorView.isDocked = false
+            monitorView.isShowingSettings = false
             monitorView.isCollapsed = collapsed
             monitorView.onToggleCollapse = { [weak self] in self?.toggleCollapsed(nil) }
             configureStatusItem()
@@ -890,16 +1094,17 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
         let screen = buttonWindow?.screen ?? NSScreen.main ?? NSScreen.screens.first
         let visible = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1280, height: 720)
         let width = windowWidth
-        let height = expandedHeight
+        monitorView.isDocked = true
+        monitorView.onToggleCollapse = nil
+        monitorView.isCollapsed = false
+        monitorView.isShowingSettings = false
+        let height = currentHeight
         var x = visible.maxX - width - 8
         if buttonRect.width > 0 {
             x = buttonRect.maxX - width
         }
         x = min(max(x, visible.minX + 8), visible.maxX - width - 8)
         let y = visible.maxY - height - 6
-        monitorView.isDocked = true
-        monitorView.onToggleCollapse = nil
-        monitorView.isCollapsed = false
         window.setFrame(NSRect(x: x, y: y, width: width, height: height), display: true)
         monitorView.refresh()
         window.makeKeyAndOrderFront(nil)
@@ -946,7 +1151,11 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
 
     @objc private func selectOpacity(_ sender: Any?) {
         guard let item = sender as? NSMenuItem else { return }
-        opacityPercent = max(10, min(100, item.tag))
+        setOpacityValue(item.tag)
+    }
+
+    private func setOpacityValue(_ value: Int) {
+        opacityPercent = max(10, min(100, value))
         UserDefaults.standard.set(opacityPercent, forKey: opacityKey)
         monitorView.opacityPercent = opacityPercent
         DispatchQueue.main.async { [weak self] in
@@ -981,14 +1190,13 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
 
     @objc private func selectChargeLimit(_ sender: Any?) {
         guard let item = sender as? NSMenuItem else { return }
-        let value = item.tag
+        selectChargeLimitValue(item.tag)
+    }
+
+    private func selectChargeLimitValue(_ value: Int) {
         let current = sysctlInt("kern.unixnu_charge_limit") ?? 0
         if value == current {
-            if value == 0 {
-                showAlert("当前未限制充电", "电池会正常充电至 100%。")
-            } else {
-                showAlert("\(value)% 充电上限已启用", "当前电量达到约 \(value)% 时会停止充电；需要时可从菜单的“充电上限”里恢复满充或换其它档位。")
-            }
+            monitorView.refresh()
             return
         }
         applyChargeLimit(value)
@@ -1017,6 +1225,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
             return
         }
         monitorView.refresh()
+        if docked { updateStatusItem() }
         if value == 0 {
             showAlert("已恢复满充", "充电上限已关闭，后台配置也已更新；重启后仍保持满充。")
         } else {

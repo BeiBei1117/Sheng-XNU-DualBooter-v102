@@ -14,18 +14,16 @@ macOS 菜单栏/桌面悬浮监控小窗，面向小米平板 6S Pro（sheng / S
 
 ## 使用
 
-- 状态栏模式：左键点击菜单栏监控项展开/收起完整面板；右键菜单可取消“停靠到状态栏（点击展开）”，切回桌面悬浮窗
-- 右键菜单“充电上限”提供关闭（满充）以及 60%–95%（每 5% 一档，60/65/70/75/80/85/90/95）的选择，并显示当前上限
-- 悬浮窗模式：单击折叠/展开，按住左键拖动窗口
-- 右键菜单：停靠到状态栏、显示/隐藏、重置位置、折叠/展开、不透明度、充电上限、退出
-- 菜单栏未停靠时的 CPU 图标也有同样的菜单
+- 状态栏模式：左键点击菜单栏监控项展开/收起完整面板
+- 面板右上角“设置”按钮（左键点击）：充电上限（关闭/满充或 60%–95%，每 5% 一档）、不透明度、窗口模式（状态栏/悬浮窗）、重置位置（悬浮窗）和退出
+- 悬浮窗模式：单击折叠/展开，按住左键拖动窗口；右上角“设置”同样可用
 - 安装脚本会添加登录自启动（LaunchAgent `local.sheng.monitor`）
 
 ## 充电上限
 
-菜单中的充电上限开关通过 `/usr/local/libexec/sheng-charge-limit` 和一次性管理员授权，写入 `kern.unixnu_charge_limit`（0=关闭，60–95），并把选择保存到 `/var/db/sheng-charge-limit`。LaunchDaemon `local.sheng.charge-limit` 在开机时自动重新应用，因此重启后仍然有效。
+面板“设置”中的充电上限档位通过 `/usr/local/libexec/sheng-charge-limit` 和一次性管理员授权，写入 `kern.unixnu_charge_limit`（0=关闭，60–95），并把选择保存到 `/var/db/sheng-charge-limit`。LaunchDaemon `local.sheng.charge-limit` 在开机时自动重新应用，因此重启后仍然有效。
 
-未运行新版 `monitor-install` 时，父目录中没有辅助程序，充电上限菜单会提示先安装。辅助程序、配置和 LaunchAgent 可用 `monitor-uninstall` 移除。
+未运行新版 `monitor-install` 时，父目录中没有辅助程序，充电上限设置会提示先安装。辅助程序、配置和 LaunchAgent 可用 `monitor-uninstall` 移除。
 
 ## 数据源
 
