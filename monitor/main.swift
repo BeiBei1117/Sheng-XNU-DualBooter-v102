@@ -171,6 +171,7 @@ private final class MonitorView: NSView {
     var onToggleCollapse: (() -> Void)?
     var isCollapsed = false { didSet { needsDisplay = true } }
     var opacityPercent = 40 { didSet { needsDisplay = true } }
+    var isDocked = false
 
     private var clusters: [ClusterReading] = []
     private var blockUsageSmooth: [Double] = []
@@ -274,6 +275,25 @@ private final class MonitorView: NSView {
 
     private func maxCPUTemperature() -> Double? {
         ["cpu0-2", "cpu3-6", "cpu7", "cpuss"].compactMap { thermal[$0] }.max()
+    }
+
+    func statusBarTitle() -> String {
+        let cpuText = haveCPU ? String(format: "CPU %3.0f%%", totalUsage) : "CPU --%"
+        let cpuTempText = maxCPUTemperature().map { String(format: "%3.0f°", $0) } ?? " --°"
+        let gpuTempText = thermal["gpu"].map { String(format: "%3.0f°", $0) } ?? " --°"
+        let percentText = battery?.percent.map { String(format: "%3d%%", $0) } ?? " --%"
+        return "\(cpuText) \(cpuTempText) GPU \(gpuTempText) \(percentText)"
+    }
+
+    func statusBarToolTip() -> String {
+        var parts: [String] = []
+        if haveCPU { parts.append(String(format: "CPU %.0f%%", totalUsage)) }
+        if let value = maxCPUTemperature() { parts.append(String(format: "CPU 最高 %.1f°C", value)) }
+        if let value = thermal["gpu"] { parts.append(String(format: "GPU %.1f°C", value)) }
+        if let value = battery?.percent { parts.append("电池 \(value)%") }
+        if let limit = chargeLimitPercent, limit > 0 { parts.append("充电上限 \(limit)%") }
+        let detail = parts.isEmpty ? "数据读取中" : parts.joined(separator: " · ")
+        return "Sheng 系统监控 · \(detail)\n点击展开 / 收起；右键打开菜单"
     }
 
     private func drawText(_ text: String, x: CGFloat, y: CGFloat, width: CGFloat, height: CGFloat,
@@ -451,7 +471,8 @@ private final class MonitorView: NSView {
         if thermalAvailable {
             drawText("TSENS 实时读数", x: left, y: footerY, width: 180, height: 16,
                      font: smallFont, color: secondaryText)
-            drawText("单击折叠 · 拖动/右键", x: right - 155, y: footerY, width: 155, height: 16,
+            let footerHint = isDocked ? "点击菜单栏收起 · 右键菜单" : "单击折叠 · 拖动/右键"
+            drawText(footerHint, x: right - 200, y: footerY, width: 200, height: 16,
                      font: NSFont.systemFont(ofSize: 9.5, weight: .regular), color: secondaryText,
                      alignment: .right)
         } else {
@@ -470,6 +491,7 @@ private final class MonitorView: NSView {
 
     override func mouseDragged(with event: NSEvent) {
         guard let window = window else { return }
+        guard !isDocked else { return }
         let current = NSEvent.mouseLocation
         let dx = current.x - dragStartMouse.x
         let dy = current.y - dragStartMouse.y
@@ -510,6 +532,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
     private let defaultsKey = "ShengMonitor.WindowFrame"
     private let collapsedKey = "ShengMonitor.Collapsed"
     private let opacityKey = "ShengMonitor.Opacity"
+    private let dockedKey = "ShengMonitor.StatusBarDocked"
 
     private var window: NSWindow!
     private var monitorView: MonitorView!
@@ -517,19 +540,33 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
     private var timer: Timer?
     private var collapsed = false
     private var opacityPercent = 40
+    private var docked = true
+    private var cpuSymbolImage: NSImage?
+    private var outsideClickMonitor: Any?
+    private var resignActiveObserver: NSObjectProtocol?
 
-    private var currentHeight: CGFloat { collapsed ? collapsedHeight : expandedHeight }
+    private var currentHeight: CGFloat {
+        docked ? expandedHeight : (collapsed ? collapsedHeight : expandedHeight)
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
         collapsed = UserDefaults.standard.bool(forKey: collapsedKey)
+        if UserDefaults.standard.object(forKey: dockedKey) != nil {
+            docked = UserDefaults.standard.bool(forKey: dockedKey)
+        }
         if let savedOpacity = UserDefaults.standard.object(forKey: opacityKey) as? Int {
             opacityPercent = max(10, min(100, savedOpacity))
         }
         monitorView = MonitorView(frame: NSRect(x: 0, y: 0, width: windowWidth, height: currentHeight))
-        monitorView.isCollapsed = collapsed
+        monitorView.isCollapsed = docked ? false : collapsed
+        monitorView.isDocked = docked
         monitorView.opacityPercent = opacityPercent
-        monitorView.onToggleCollapse = { [weak self] in self?.toggleCollapsed(nil) }
+        if docked {
+            monitorView.onToggleCollapse = nil
+        } else {
+            monitorView.onToggleCollapse = { [weak self] in self?.toggleCollapsed(nil) }
+        }
         monitorView.contextMenu = makeMenu()
 
         window = KeyableWindow(contentRect: NSRect(x: 0, y: 0, width: windowWidth, height: currentHeight),
@@ -553,39 +590,116 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
         self.timer = timer
 
         setupStatusItem()
-        window.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
-        window.orderFrontRegardless()
+        monitorView.refresh()
+        updateStatusItem()
+        if !docked {
+            window.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+            window.orderFrontRegardless()
+        }
     }
 
     @objc private func tick() {
         monitorView.refresh()
+        if docked { updateStatusItem() }
     }
 
     private func setupStatusItem() {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         if let button = statusItem.button {
             if let image = NSImage(systemSymbolName: "cpu", accessibilityDescription: "Sheng 监控") {
+                cpuSymbolImage = image
                 button.image = image
+                button.imagePosition = .imageLeading
             } else {
                 button.title = "SYS"
             }
             button.toolTip = "Sheng 系统监控"
         }
+        configureStatusItem()
+        updateStatusItem()
+    }
+
+    private func configureStatusItem() {
+        guard let button = statusItem.button else { return }
+        if docked {
+            statusItem.menu = nil
+            button.target = self
+            button.action = #selector(statusItemClicked(_:))
+            button.sendAction(on: [.leftMouseUp, .rightMouseUp])
+        } else {
+            button.target = nil
+            button.action = nil
+            statusItem.menu = makeMenu()
+        }
+    }
+
+    private func updateStatusItem() {
+        guard let button = statusItem.button else { return }
+        if docked {
+            button.imagePosition = .imageLeading
+            if let image = cpuSymbolImage {
+                button.image = image
+                button.title = " " + monitorView.statusBarTitle()
+            } else {
+                button.image = nil
+                button.title = "SYS " + monitorView.statusBarTitle()
+            }
+            button.font = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .medium)
+            button.toolTip = monitorView.statusBarToolTip()
+        } else {
+            if let image = cpuSymbolImage {
+                button.image = image
+                button.imagePosition = .imageOnly
+                button.title = ""
+            } else {
+                button.image = nil
+                button.imagePosition = .imageLeading
+                button.title = "SYS"
+            }
+            button.toolTip = "Sheng 系统监控 · 点击打开菜单"
+        }
+    }
+
+    @objc private func statusItemClicked(_ sender: Any?) {
+        let event = NSApp.currentEvent
+        let isRightClick = event?.type == .rightMouseUp
+            || (event?.modifierFlags.contains(.control) ?? false)
+        if isRightClick {
+            showStatusMenu()
+        } else {
+            toggleDockedPanel()
+        }
+    }
+
+    private func showStatusMenu() {
+        guard statusItem != nil else { return }
         statusItem.menu = makeMenu()
+        statusItem.button?.performClick(nil)
+        statusItem.menu = docked ? nil : makeMenu()
     }
 
     private func makeMenu() -> NSMenu {
         let menu = NSMenu()
-        let toggle = NSMenuItem(title: "显示 / 隐藏监控窗口", action: #selector(toggleWindow(_:)), keyEquivalent: "")
-        toggle.target = self
-        menu.addItem(toggle)
-        let reset = NSMenuItem(title: "重置窗口位置", action: #selector(resetPosition(_:)), keyEquivalent: "")
-        reset.target = self
-        menu.addItem(reset)
-        let collapseItem = NSMenuItem(title: "折叠 / 展开小窗", action: #selector(toggleCollapsed(_:)), keyEquivalent: "")
-        collapseItem.target = self
-        menu.addItem(collapseItem)
+        if docked {
+            let panelItem = NSMenuItem(title: "展开 / 收起状态栏面板", action: #selector(toggleDockedPanelAction(_:)), keyEquivalent: "")
+            panelItem.target = self
+            menu.addItem(panelItem)
+        } else {
+            let toggle = NSMenuItem(title: "显示 / 隐藏监控窗口", action: #selector(toggleWindow(_:)), keyEquivalent: "")
+            toggle.target = self
+            menu.addItem(toggle)
+            let reset = NSMenuItem(title: "重置窗口位置", action: #selector(resetPosition(_:)), keyEquivalent: "")
+            reset.target = self
+            menu.addItem(reset)
+            let collapseItem = NSMenuItem(title: "折叠 / 展开小窗", action: #selector(toggleCollapsed(_:)), keyEquivalent: "")
+            collapseItem.target = self
+            menu.addItem(collapseItem)
+        }
+        let dockItem = NSMenuItem(title: "停靠到状态栏（点击展开）", action: #selector(toggleDockedMode(_:)), keyEquivalent: "")
+        dockItem.target = self
+        dockItem.state = docked ? .on : .off
+        menu.addItem(dockItem)
         let opacityItem = NSMenuItem(title: "不透明度（越高越实）", action: nil, keyEquivalent: "")
         let opacityMenu = NSMenu(title: "不透明度")
         for value in stride(from: 10, through: 100, by: 10) {
@@ -629,16 +743,20 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
                                       y: oldFrame.maxY - size.height,
                                       width: size.width, height: size.height)
                 if NSScreen.screens.contains(where: { $0.visibleFrame.intersects(anchored) }) {
-                    window.setFrameOrigin(anchored.origin)
+                    window.setFrame(anchored, display: false)
                     return
                 }
             }
         }
-        window.setFrameOrigin(defaultWindowOrigin())
+        window.setFrame(NSRect(origin: defaultWindowOrigin(), size: size), display: false)
     }
 
     @objc private func toggleWindow(_ sender: Any?) {
         guard let window = window else { return }
+        guard !docked else {
+            toggleDockedPanel()
+            return
+        }
         if window.isVisible {
             window.orderOut(nil)
         } else {
@@ -653,6 +771,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
 
     @objc private func toggleCollapsed(_ sender: Any?) {
         guard let window = window else { return }
+        guard !docked else { return }
         collapsed.toggle()
         UserDefaults.standard.set(collapsed, forKey: collapsedKey)
         monitorView.isCollapsed = collapsed
@@ -671,6 +790,118 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
         window.orderFrontRegardless()
     }
 
+    @objc private func toggleDockedMode(_ sender: Any?) {
+        setDockedMode(!docked)
+    }
+
+    @objc private func toggleDockedPanelAction(_ sender: Any?) {
+        toggleDockedPanel()
+    }
+
+    private func setDockedMode(_ value: Bool) {
+        guard value != docked else { return }
+        if value {
+            savePosition()
+            hideDockedPanel()
+            docked = true
+            UserDefaults.standard.set(true, forKey: dockedKey)
+            monitorView.isDocked = true
+            monitorView.isCollapsed = false
+            monitorView.onToggleCollapse = nil
+            window.orderOut(nil)
+            configureStatusItem()
+            updateStatusItem()
+            monitorView.refresh()
+        } else {
+            hideDockedPanel()
+            docked = false
+            UserDefaults.standard.set(false, forKey: dockedKey)
+            monitorView.isDocked = false
+            monitorView.isCollapsed = collapsed
+            monitorView.onToggleCollapse = { [weak self] in self?.toggleCollapsed(nil) }
+            configureStatusItem()
+            updateStatusItem()
+            let size = NSSize(width: windowWidth, height: currentHeight)
+            window.setFrame(NSRect(origin: window.frame.origin, size: size), display: false)
+            restorePosition()
+            monitorView.refresh()
+            window.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+            window.orderFrontRegardless()
+        }
+    }
+
+    private func toggleDockedPanel() {
+        guard docked else { return }
+        if window.isVisible {
+            hideDockedPanel()
+        } else {
+            showDockedPanel()
+        }
+    }
+
+    private func showDockedPanel() {
+        guard docked, let button = statusItem.button else { return }
+        let buttonWindow = button.window
+        let rectInWindow = button.convert(button.bounds, to: nil)
+        let buttonRect = buttonWindow?.convertToScreen(rectInWindow) ?? NSRect.zero
+        let screen = buttonWindow?.screen ?? NSScreen.main ?? NSScreen.screens.first
+        let visible = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1280, height: 720)
+        let width = windowWidth
+        let height = expandedHeight
+        var x = visible.maxX - width - 8
+        if buttonRect.width > 0 {
+            x = buttonRect.maxX - width
+        }
+        x = min(max(x, visible.minX + 8), visible.maxX - width - 8)
+        let y = visible.maxY - height - 6
+        monitorView.isDocked = true
+        monitorView.onToggleCollapse = nil
+        monitorView.isCollapsed = false
+        window.setFrame(NSRect(x: x, y: y, width: width, height: height), display: true)
+        monitorView.refresh()
+        window.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+        window.orderFrontRegardless()
+        installDockedDismissObservers()
+        updateStatusItem()
+    }
+
+    private func hideDockedPanel() {
+        removeDockedDismissObservers()
+        if let window = window, window.isVisible {
+            window.orderOut(nil)
+        }
+    }
+
+    private func installDockedDismissObservers() {
+        removeDockedDismissObservers()
+        resignActiveObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didResignActiveNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            guard let strongSelf = self, strongSelf.docked else { return }
+            strongSelf.hideDockedPanel()
+        }
+        outsideClickMonitor = NSEvent.addGlobalMonitorForEvents(
+            matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]
+        ) { [weak self] _ in
+            DispatchQueue.main.async {
+                self?.hideDockedPanel()
+            }
+        }
+    }
+
+    private func removeDockedDismissObservers() {
+        if let monitor = outsideClickMonitor {
+            NSEvent.removeMonitor(monitor)
+            outsideClickMonitor = nil
+        }
+        if let observer = resignActiveObserver {
+            NotificationCenter.default.removeObserver(observer)
+            resignActiveObserver = nil
+        }
+    }
+
     @objc private func selectOpacity(_ sender: Any?) {
         guard let item = sender as? NSMenuItem else { return }
         opacityPercent = max(10, min(100, item.tag))
@@ -683,7 +914,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
 
     private func refreshMenus() {
         monitorView.contextMenu = makeMenu()
-        if statusItem != nil {
+        if statusItem != nil && !docked {
             statusItem.menu = makeMenu()
         }
     }
@@ -761,12 +992,13 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
     }
 
     private func savePosition() {
-        guard let window = window else { return }
+        guard !docked, let window = window else { return }
         UserDefaults.standard.set(NSStringFromRect(window.frame), forKey: defaultsKey)
     }
 
     func applicationWillTerminate(_ notification: Notification) {
         timer?.invalidate()
+        removeDockedDismissObservers()
         UserDefaults.standard.set(collapsed, forKey: collapsedKey)
         UserDefaults.standard.set(opacityPercent, forKey: opacityKey)
         savePosition()
