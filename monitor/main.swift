@@ -1,0 +1,501 @@
+import AppKit
+import Darwin
+import Foundation
+
+// MARK: - sysctl helpers
+
+private func sysctlString(_ name: String) -> String? {
+    var size = 0
+    if sysctlbyname(name, nil, &size, nil, 0) != 0 || size <= 0 { return nil }
+    var buffer = [CChar](repeating: 0, count: size + 1)
+    if sysctlbyname(name, &buffer, &size, nil, 0) != 0 { return nil }
+    return String(cString: buffer)
+}
+
+private func expandCPUList(_ spec: String) -> [Int] {
+    var result: [Int] = []
+    for part in spec.split(separator: ",") {
+        let pieces = part.split(separator: "-")
+        if pieces.count == 2, let first = Int(pieces[0]), let last = Int(pieces[1]), first <= last {
+            result.append(contentsOf: first...last)
+        } else if let value = Int(part) {
+            result.append(value)
+        }
+    }
+    return result
+}
+
+private struct ClusterReading {
+    let label: String
+    let cores: String
+    var usage: Double
+    let frequencyGHz: Double
+}
+
+private struct BatteryReading {
+    let percent: Int?
+    let temperatureC: Double?
+    let chargeText: String
+    let charging: Bool
+}
+
+private func parseCPUFreq(_ text: String) -> (clusters: [ClusterReading], total: Double)? {
+    let lines = text.split(separator: "\n").map(String.init)
+    var busy: [Double] = []
+    var clusters: [ClusterReading] = []
+
+    for line in lines {
+        if let range = line.range(of: "cpu_busy_pm=") {
+            busy = line[range.upperBound...].split(separator: ",").compactMap { Double($0) }
+        }
+        guard line.hasPrefix("d") else { continue }
+        let parts = line.split(separator: " ", omittingEmptySubsequences: true).map(String.init)
+        guard parts.count >= 3 else { continue }
+        var coresSpec = ""
+        var coreName = ""
+        var stateKHz = 0.0
+        for part in parts {
+            if part.hasPrefix("cpus=") {
+                coresSpec = String(part.dropFirst(5))
+            } else if part.hasPrefix("cores=") {
+                coreName = String(part.dropFirst(6))
+            } else if part.hasPrefix("state_khz=") {
+                stateKHz = Double(part.dropFirst(10)) ?? 0
+            }
+        }
+        guard !coresSpec.isEmpty else { continue }
+        let indices = expandCPUList(coresSpec)
+        var label = "C"
+        if coreName.contains("A510") {
+            label = "E"
+        } else if coreName.contains("X3") {
+            label = "P"
+        } else if coreName.contains("A715") || coreName.contains("A710") {
+            label = "M"
+        }
+        var usage = 0.0
+        if !indices.isEmpty && !busy.isEmpty {
+            let values = indices.compactMap { index -> Double? in
+                guard index >= 0, index < busy.count else { return nil }
+                return busy[index]
+            }
+            if !values.isEmpty {
+                usage = values.reduce(0, +) / Double(values.count) / 10.0
+            }
+        }
+        clusters.append(ClusterReading(label: label, cores: coresSpec, usage: usage,
+                                       frequencyGHz: stateKHz / 1_000_000.0))
+    }
+
+    guard !clusters.isEmpty else { return nil }
+    let total: Double
+    if !busy.isEmpty {
+        total = busy.reduce(0, +) / Double(busy.count) / 10.0
+    } else {
+        total = clusters.map(\.usage).reduce(0, +) / Double(clusters.count)
+    }
+    return (clusters, total)
+}
+
+private func parseThermal(_ text: String) -> [String: Double] {
+    var result: [String: Double] = [:]
+    for line in text.split(separator: "\n") {
+        guard line.hasPrefix("[thermal] ") else { continue }
+        let tokens = line.split(separator: " ", omittingEmptySubsequences: true).map(String.init)
+        var index = 2
+        while index + 1 < tokens.count {
+            let name = tokens[index]
+            let pair = tokens[index + 1].split(separator: "/")
+            if let first = pair.first, let value = Double(first) {
+                result[name] = value
+            }
+            index += 2
+        }
+    }
+    return result
+}
+
+private func parseBattery(_ text: String) -> BatteryReading? {
+    guard let line = text.split(separator: "\n").first(where: { $0.hasPrefix("battery:") }) else {
+        return nil
+    }
+    var fields: [String: String] = [:]
+    for token in line.split(separator: " ", omittingEmptySubsequences: true) {
+        let parts = token.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
+        if parts.count == 2 {
+            fields[String(parts[0])] = String(parts[1])
+        }
+    }
+    let percent = fields["pct"].flatMap { Int($0) }
+    let temperature = fields["temp"].flatMap { Double($0) }.map { $0 / 100.0 }
+    let millivolts = fields["mv"].flatMap { Double($0) } ?? 0
+    let milliamps = fields["ma"].flatMap { Double($0) } ?? 0
+    let watts = abs(millivolts * milliamps) / 1_000_000.0
+    let charging = milliamps > 20
+    let chargeText: String
+    if milliamps > 20 {
+        chargeText = String(format: "充电 %.1f W", watts)
+    } else if milliamps < -20 {
+        chargeText = String(format: "放电 %.1f W", watts)
+    } else {
+        chargeText = "未充电"
+    }
+    return BatteryReading(percent: percent, temperatureC: temperature,
+                          chargeText: chargeText, charging: charging)
+}
+
+// MARK: - custom drawn widget view
+
+private final class MonitorView: NSView {
+    var contextMenu: NSMenu?
+
+    private var clusters: [ClusterReading] = []
+    private var blockUsageSmooth: [Double] = []
+    private var haveCPU = false
+    private var totalUsage: Double = 0
+    private var thermal: [String: Double] = [:]
+    private var thermalAvailable = false
+    private var battery: BatteryReading?
+    private var dragStartMouse = NSPoint.zero
+    private var dragStartWindowOrigin = NSPoint.zero
+
+    private let primaryText = NSColor(srgbRed: 0.96, green: 0.97, blue: 1.0, alpha: 1.0)
+    private let secondaryText = NSColor(srgbRed: 0.68, green: 0.72, blue: 0.80, alpha: 1.0)
+    private let accent = NSColor(srgbRed: 0.36, green: 0.64, blue: 1.0, alpha: 1.0)
+    private let goodColor = NSColor(srgbRed: 0.40, green: 0.86, blue: 0.60, alpha: 1.0)
+    private let warnColor = NSColor(srgbRed: 0.98, green: 0.82, blue: 0.30, alpha: 1.0)
+
+    override var isFlipped: Bool { true }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    func refresh() {
+        let freqText = sysctlString("kern.unixnu_cpufreq") ?? ""
+        if let parsed = parseCPUFreq(freqText) {
+            if haveCPU, blockUsageSmooth.count == parsed.clusters.count {
+                for index in parsed.clusters.indices {
+                    blockUsageSmooth[index] += 0.30 * (parsed.clusters[index].usage - blockUsageSmooth[index])
+                }
+                totalUsage += 0.30 * (parsed.total - totalUsage)
+            } else {
+                blockUsageSmooth = parsed.clusters.map(\.usage)
+                totalUsage = parsed.total
+            }
+            clusters = zip(parsed.clusters, blockUsageSmooth).map { reading, usage in
+                var updated = reading
+                updated.usage = usage
+                return updated
+            }
+            haveCPU = true
+        } else {
+            clusters = []
+            blockUsageSmooth = []
+            haveCPU = false
+        }
+
+        let displayText = sysctlString("kern.unixnu_disp_diag") ?? ""
+        thermal = parseThermal(displayText)
+        thermalAvailable = !thermal.isEmpty
+        battery = parseBattery(sysctlString("kern.unixnu_charger_diag") ?? "")
+        needsDisplay = true
+    }
+
+    private func temperatureText(_ value: Double?) -> String {
+        guard let value = value else { return "--" }
+        return String(format: "%.1f°C", value)
+    }
+
+    private func temperatureColor(_ value: Double?) -> NSColor {
+        guard let value = value else { return secondaryText }
+        if value >= 90 { return NSColor(srgbRed: 1.0, green: 0.36, blue: 0.30, alpha: 1.0) }
+        if value >= 80 { return NSColor(srgbRed: 1.0, green: 0.62, blue: 0.20, alpha: 1.0) }
+        if value >= 70 { return NSColor(srgbRed: 0.98, green: 0.82, blue: 0.30, alpha: 1.0) }
+        return goodColor
+    }
+
+    private func drawText(_ text: String, x: CGFloat, y: CGFloat, width: CGFloat, height: CGFloat,
+                          font: NSFont, color: NSColor, alignment: NSTextAlignment = .left) {
+        let style = NSMutableParagraphStyle()
+        style.alignment = alignment
+        style.lineBreakMode = .byTruncatingTail
+        let attributes: [NSAttributedString.Key: Any] = [
+            .font: font,
+            .foregroundColor: color,
+            .paragraphStyle: style,
+        ]
+        (text as NSString).draw(in: NSRect(x: x, y: y, width: width, height: height),
+                                withAttributes: attributes)
+    }
+
+    private func drawBar(x: CGFloat, y: CGFloat, width: CGFloat, height: CGFloat,
+                         fraction: Double, color: NSColor) {
+        let track = NSBezierPath(roundedRect: NSRect(x: x, y: y, width: width, height: height),
+                                 xRadius: height / 2.0, yRadius: height / 2.0)
+        NSColor(calibratedWhite: 1.0, alpha: 0.14).setFill()
+        track.fill()
+        let clamped = min(max(fraction, 0.0), 1.0)
+        guard clamped > 0.005 else { return }
+        let fillWidth = max(height, width * CGFloat(clamped))
+        let fill = NSBezierPath(roundedRect: NSRect(x: x, y: y, width: fillWidth, height: height),
+                                xRadius: height / 2.0, yRadius: height / 2.0)
+        color.setFill()
+        fill.fill()
+    }
+
+    override func draw(_ dirtyRect: NSRect) {
+        super.draw(dirtyRect)
+        let card = bounds.insetBy(dx: 8, dy: 8)
+        let cardPath = NSBezierPath(roundedRect: card, xRadius: 18, yRadius: 18)
+        NSColor(srgbRed: 0.07, green: 0.09, blue: 0.13, alpha: 0.94).setFill()
+        cardPath.fill()
+        NSColor(calibratedWhite: 1.0, alpha: 0.13).setStroke()
+        cardPath.lineWidth = 1.0
+        cardPath.stroke()
+
+        let left = card.minX + 14
+        let right = card.maxX - 14
+        let width = right - left
+        let top = card.minY
+
+        let titleFont = NSFont.systemFont(ofSize: 15, weight: .semibold)
+        let smallFont = NSFont.systemFont(ofSize: 11, weight: .medium)
+        let smallMono = NSFont.monospacedDigitSystemFont(ofSize: 11, weight: .regular)
+        let rowFont = NSFont.systemFont(ofSize: 12.5, weight: .semibold)
+        let rowMono = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .regular)
+        let smallMonoBold = NSFont.monospacedDigitSystemFont(ofSize: 12.5, weight: .semibold)
+
+        drawText("系统监控", x: left, y: top + 11, width: 160, height: 22,
+                 font: titleFont, color: primaryText)
+        let statusText = thermalAvailable ? "● 温度在线" : "● 温度未启用"
+        drawText(statusText, x: right - 130, y: top + 14, width: 130, height: 18,
+                 font: NSFont.systemFont(ofSize: 10.5, weight: .medium),
+                 color: thermalAvailable ? goodColor : warnColor, alignment: .right)
+
+        let cpuText = haveCPU ? String(format: "%.0f%%", totalUsage) : "--"
+        drawText(cpuText, x: left, y: top + 34, width: 140, height: 50,
+                 font: NSFont.monospacedDigitSystemFont(ofSize: 38, weight: .bold), color: primaryText)
+        drawText("CPU 总占用", x: left + 132, y: top + 51, width: 150, height: 20,
+                 font: NSFont.systemFont(ofSize: 12, weight: .medium), color: secondaryText)
+
+        let firstRowY = top + 92
+        for (index, cluster) in clusters.prefix(3).enumerated() {
+            let y = firstRowY + CGFloat(index) * 23
+            drawText("\(cluster.label) \(cluster.cores)", x: left, y: y, width: 50, height: 20,
+                     font: rowFont, color: primaryText)
+            drawBar(x: left + 52, y: y + 8, width: 64, height: 6,
+                    fraction: cluster.usage / 100.0, color: accent)
+            drawText(String(format: "%.0f%%", cluster.usage), x: left + 120, y: y,
+                     width: 42, height: 20, font: rowMono, color: primaryText, alignment: .right)
+            drawText(String(format: "%.2f GHz", cluster.frequencyGHz), x: left + 166, y: y,
+                     width: 78, height: 20, font: rowMono, color: secondaryText)
+            let value = thermal["cpu\(cluster.cores)"]
+            drawText(temperatureText(value), x: right - 64, y: y, width: 64, height: 20,
+                     font: smallMonoBold, color: temperatureColor(value), alignment: .right)
+        }
+
+        let divider = NSBezierPath()
+        divider.move(to: NSPoint(x: left, y: top + 164))
+        divider.line(to: NSPoint(x: right, y: top + 164))
+        NSColor(calibratedWhite: 1.0, alpha: 0.10).setStroke()
+        divider.lineWidth = 1.0
+        divider.stroke()
+
+        let gpuY = top + 173
+        drawText("GPU 温度", x: left, y: gpuY, width: 150, height: 20,
+                 font: rowFont, color: secondaryText)
+        let gpuValue = thermal["gpu"]
+        drawText(temperatureText(gpuValue), x: right - 64, y: gpuY, width: 64, height: 20,
+                 font: smallMonoBold, color: temperatureColor(gpuValue), alignment: .right)
+
+        let batteryY = top + 197
+        if let battery = battery {
+            let percentText = battery.percent.map { "\($0)%" } ?? "--"
+            let leftText = "电池 \(percentText) · \(battery.chargeText)"
+            drawText(leftText, x: left, y: batteryY, width: 238, height: 20,
+                     font: NSFont.systemFont(ofSize: 12, weight: .medium),
+                     color: battery.charging ? goodColor : primaryText)
+            drawText(temperatureText(battery.temperatureC), x: right - 64, y: batteryY,
+                     width: 64, height: 20, font: smallMonoBold,
+                     color: temperatureColor(battery.temperatureC), alignment: .right)
+        } else {
+            drawText("电池 --", x: left, y: batteryY, width: 220, height: 20,
+                     font: NSFont.systemFont(ofSize: 12, weight: .medium), color: secondaryText)
+            drawText("--", x: right - 64, y: batteryY, width: 64, height: 20,
+                     font: smallMonoBold, color: secondaryText, alignment: .right)
+        }
+
+        let footerY = top + 221
+        if thermalAvailable {
+            drawText("TSENS 实时读数", x: left, y: footerY, width: 180, height: 16,
+                     font: smallFont, color: secondaryText)
+        } else {
+            drawText("温度未启用：需要 thermal=1 启动镜像", x: left, y: footerY, width: width - 82, height: 16,
+                     font: smallFont, color: warnColor)
+        }
+        drawText("拖动移动 · 右键菜单", x: right - 136, y: footerY, width: 136, height: 16,
+                 font: NSFont.systemFont(ofSize: 9.5, weight: .regular), color: secondaryText,
+                 alignment: .right)
+    }
+
+    override func mouseDown(with event: NSEvent) {
+        guard let window = window else { return }
+        dragStartMouse = NSEvent.mouseLocation
+        dragStartWindowOrigin = window.frame.origin
+    }
+
+    override func mouseDragged(with event: NSEvent) {
+        guard let window = window else { return }
+        let current = NSEvent.mouseLocation
+        window.setFrameOrigin(NSPoint(x: dragStartWindowOrigin.x + current.x - dragStartMouse.x,
+                                      y: dragStartWindowOrigin.y + current.y - dragStartMouse.y))
+    }
+
+    override func rightMouseDown(with event: NSEvent) {
+        if let menu = contextMenu {
+            NSMenu.popUpContextMenu(menu, with: event, for: self)
+        } else {
+            super.rightMouseDown(with: event)
+        }
+    }
+}
+
+// MARK: - application delegate
+
+private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
+    private let windowWidth: CGFloat = 360
+    private let windowHeight: CGFloat = 256
+    private let defaultsKey = "ShengMonitor.WindowFrame"
+
+    private var window: NSWindow!
+    private var monitorView: MonitorView!
+    private var statusItem: NSStatusItem!
+    private var timer: Timer?
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        NSApp.setActivationPolicy(.accessory)
+        monitorView = MonitorView(frame: NSRect(x: 0, y: 0, width: windowWidth, height: windowHeight))
+        monitorView.contextMenu = makeMenu()
+
+        window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: windowWidth, height: windowHeight),
+                          styleMask: [.borderless], backing: .buffered, defer: false)
+        window.contentView = monitorView
+        window.isOpaque = false
+        window.backgroundColor = .clear
+        window.hasShadow = true
+        window.level = .floating
+        window.collectionBehavior = [.canJoinAllSpaces]
+        window.isReleasedWhenClosed = false
+        window.delegate = self
+
+        restorePosition()
+        monitorView.refresh()
+
+        let timer = Timer(timeInterval: 1.0, target: self, selector: #selector(tick),
+                          userInfo: nil, repeats: true)
+        timer.tolerance = 0.1
+        RunLoop.main.add(timer, forMode: .common)
+        self.timer = timer
+
+        setupStatusItem()
+        window.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+        window.orderFrontRegardless()
+    }
+
+    @objc private func tick() {
+        monitorView.refresh()
+    }
+
+    private func setupStatusItem() {
+        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        if let button = statusItem.button {
+            if let image = NSImage(systemSymbolName: "cpu", accessibilityDescription: "Sheng 监控") {
+                button.image = image
+            } else {
+                button.title = "SYS"
+            }
+            button.toolTip = "Sheng 系统监控"
+        }
+        statusItem.menu = makeMenu()
+    }
+
+    private func makeMenu() -> NSMenu {
+        let menu = NSMenu()
+        let toggle = NSMenuItem(title: "显示 / 隐藏监控窗口", action: #selector(toggleWindow(_:)), keyEquivalent: "")
+        toggle.target = self
+        menu.addItem(toggle)
+        let reset = NSMenuItem(title: "重置窗口位置", action: #selector(resetPosition(_:)), keyEquivalent: "")
+        reset.target = self
+        menu.addItem(reset)
+        menu.addItem(NSMenuItem.separator())
+        let quit = NSMenuItem(title: "退出监控", action: #selector(quitApp(_:)), keyEquivalent: "")
+        quit.target = self
+        menu.addItem(quit)
+        return menu
+    }
+
+    private func defaultWindowOrigin() -> NSPoint {
+        guard let screen = NSScreen.main ?? NSScreen.screens.first else {
+            return NSPoint(x: 80, y: 80)
+        }
+        let visible = screen.visibleFrame
+        return NSPoint(x: visible.maxX - windowWidth - 24, y: visible.maxY - windowHeight - 24)
+    }
+
+    private func restorePosition() {
+        if let saved = UserDefaults.standard.string(forKey: defaultsKey) {
+            let frame = NSRectFromString(saved)
+            if frame.size == NSSize(width: windowWidth, height: windowHeight),
+               NSScreen.screens.contains(where: { $0.visibleFrame.intersects(frame) }) {
+                window.setFrameOrigin(frame.origin)
+                return
+            }
+        }
+        window.setFrameOrigin(defaultWindowOrigin())
+    }
+
+    @objc private func toggleWindow(_ sender: Any?) {
+        guard let window = window else { return }
+        if window.isVisible {
+            window.orderOut(nil)
+        } else {
+            if !NSScreen.screens.contains(where: { $0.visibleFrame.intersects(window.frame) }) {
+                window.setFrameOrigin(defaultWindowOrigin())
+            }
+            window.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+            window.orderFrontRegardless()
+        }
+    }
+
+    @objc private func resetPosition(_ sender: Any?) {
+        guard let window = window else { return }
+        window.setFrameOrigin(defaultWindowOrigin())
+        window.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+        window.orderFrontRegardless()
+    }
+
+    @objc private func quitApp(_ sender: Any?) {
+        NSApp.terminate(nil)
+    }
+
+    func windowDidMove(_ notification: Notification) {
+        savePosition()
+    }
+
+    private func savePosition() {
+        guard let window = window else { return }
+        UserDefaults.standard.set(NSStringFromRect(window.frame), forKey: defaultsKey)
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        timer?.invalidate()
+        savePosition()
+    }
+}
+
+let app = NSApplication.shared
+let delegate = AppDelegate()
+app.delegate = delegate
+app.setActivationPolicy(.accessory)
+app.run()
