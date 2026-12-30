@@ -8,7 +8,7 @@ macOS 菜单栏/桌面悬浮监控小窗，面向小米平板 6S Pro（sheng / S
 - CPU 三个簇的温度（来自 SM8550 TSENS，经 `kern.unixnu_disp_diag` 的 `[thermal]` 行）
 - GPU 温度
 - 电池百分比、充电/放电功率、电池温度、健康度、循环次数、当前充电上限
-- 右键/菜单栏菜单中的“充电上限”子菜单（关闭或 60%–95% 各档）
+- 面板“设置”中的“充电上限”档位（关闭或 60%–95% 各档）
 - 可调不透明度（10%–90% 为深色半透明，100% 为白底黑字）；单击小窗可折叠/展开；折叠后显示 CPU 总占用、CPU/GPU 温度、电池百分比
 - 状态栏模式（默认开启）：监控固定在菜单栏，显示 CPU 占用、CPU 最高温度、GPU 温度和电池百分比；点击菜单栏监控项展开/收起完整面板
 
@@ -21,7 +21,7 @@ macOS 菜单栏/桌面悬浮监控小窗，面向小米平板 6S Pro（sheng / S
 
 ## 充电上限
 
-面板“设置”中的充电上限档位通过 `/usr/local/libexec/sheng-charge-limit` 和一次性管理员授权，写入 `kern.unixnu_charge_limit`（0=关闭，60–95），并把选择保存到 `/var/db/sheng-charge-limit`。LaunchDaemon `local.sheng.charge-limit` 在开机时自动重新应用，因此重启后仍然有效。
+面板“设置”中的充电上限档位通过 `/usr/local/libexec/sheng-charge-limit` 写入 `kern.unixnu_charge_limit`（0=关闭，60–95），并把选择保存到 `/var/db/sheng-charge-limit`。安装器会安装一条仅允许该 helper 执行 `set` 的 sudoers 免密规则（`/etc/sudoers.d/local.sheng-charge-limit`），因此首次安装/更新时需输入一次管理员密码，之后在面板内切换档位不再提示。LaunchDaemon `local.sheng.charge-limit` 在开机时自动重新应用，因此重启后仍然有效。
 
 未运行新版 `monitor-install` 时，父目录中没有辅助程序，充电上限设置会提示先安装。辅助程序、配置和 LaunchAgent 可用 `monitor-uninstall` 移除。
 

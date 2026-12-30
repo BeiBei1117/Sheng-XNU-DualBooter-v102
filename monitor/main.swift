@@ -167,7 +167,6 @@ private func parseBattery(_ text: String) -> BatteryReading? {
 // MARK: - custom drawn widget view
 
 private final class MonitorView: NSView {
-    var contextMenu: NSMenu?
     var onToggleCollapse: (() -> Void)?
     var onContentHeightChanged: (() -> Void)?
     var onSelectChargeLimit: ((Int) -> Void)?
@@ -308,7 +307,7 @@ private final class MonitorView: NSView {
         if let value = battery?.percent { parts.append("电池 \(value)%") }
         if let limit = chargeLimitPercent, limit > 0 { parts.append("充电上限 \(limit)%") }
         let detail = parts.isEmpty ? "数据读取中" : parts.joined(separator: " · ")
-        return "Sheng 系统监控 · \(detail)\n点击展开 / 收起；右键打开菜单"
+        return "Sheng 系统监控 · \(detail)\n点击展开 / 收起"
     }
 
     private func drawText(_ text: String, x: CGFloat, y: CGFloat, width: CGFloat, height: CGFloat,
@@ -671,13 +670,6 @@ private final class MonitorView: NSView {
         dragMoved = false
     }
 
-    override func rightMouseDown(with event: NSEvent) {
-        if let menu = contextMenu {
-            NSMenu.popUpContextMenu(menu, with: event, for: self)
-        } else {
-            super.rightMouseDown(with: event)
-        }
-    }
 }
 
 // MARK: - application delegate
@@ -707,8 +699,6 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
     private var cpuSymbolImage: NSImage?
     private var outsideClickMonitor: Any?
     private var resignActiveObserver: NSObjectProtocol?
-    private var statusRightClickMonitor: Any?
-    private var lastStatusMenuPresentedAt = Date.distantPast
 
     private var currentExpandedHeight: CGFloat {
         if monitorView != nil && monitorView.isShowingSettings { return settingsHeight }
@@ -744,8 +734,6 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
         } else {
             monitorView.onToggleCollapse = { [weak self] in self?.toggleCollapsed(nil) }
         }
-        monitorView.contextMenu = makeMenu()
-
         window = KeyableWindow(contentRect: NSRect(x: 0, y: 0, width: windowWidth, height: currentHeight),
                                styleMask: [.borderless], backing: .buffered, defer: false)
         window.contentView = monitorView
@@ -825,18 +813,10 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
 
     private func configureStatusItem() {
         guard let button = statusItem.button else { return }
-        if docked {
-            statusItem.menu = nil
-            button.target = self
-            button.action = #selector(statusItemClicked(_:))
-            button.sendAction(on: [.leftMouseUp, .rightMouseUp])
-            installStatusRightClickMonitor()
-        } else {
-            removeStatusRightClickMonitor()
-            button.target = nil
-            button.action = nil
-            statusItem.menu = makeMenu()
-        }
+        statusItem.menu = nil
+        button.target = self
+        button.action = #selector(statusItemClicked(_:))
+        button.sendAction(on: [.leftMouseUp])
     }
 
     private func updateStatusItem() {
@@ -862,111 +842,12 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
                 button.imagePosition = .imageLeading
                 button.title = "SYS"
             }
-            button.toolTip = "Sheng 系统监控 · 点击打开菜单"
+            button.toolTip = "Sheng 系统监控 · 点击显示 / 隐藏窗口"
         }
     }
 
     @objc private func statusItemClicked(_ sender: Any?) {
-        let event = NSApp.currentEvent
-        let isRightClick = event?.type == .rightMouseUp
-            || (event?.modifierFlags.contains(.control) ?? false)
-        if isRightClick {
-            if let button = statusItem.button {
-                showStatusMenu(from: button)
-            }
-        } else {
-            toggleDockedPanel()
-        }
-    }
-
-    private func installStatusRightClickMonitor() {
-        removeStatusRightClickMonitor()
-        statusRightClickMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.rightMouseDown]) { [weak self] _ in
-            let location = NSEvent.mouseLocation
-            DispatchQueue.main.async {
-                guard let strongSelf = self,
-                      strongSelf.docked,
-                      let button = strongSelf.statusItem.button,
-                      let window = button.window,
-                      window.frame.contains(location) else { return }
-                strongSelf.showStatusMenu(from: button)
-            }
-        }
-    }
-
-    private func removeStatusRightClickMonitor() {
-        if let monitor = statusRightClickMonitor {
-            NSEvent.removeMonitor(monitor)
-            statusRightClickMonitor = nil
-        }
-    }
-
-    private func showStatusMenu(from button: NSStatusBarButton) {
-        let now = Date()
-        guard now.timeIntervalSince(lastStatusMenuPresentedAt) > 0.3 else { return }
-        lastStatusMenuPresentedAt = now
-        let menu = makeMenu()
-        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: button.bounds.height + 4), in: button)
-    }
-
-    private func makeMenu() -> NSMenu {
-        let menu = NSMenu()
-        if docked {
-            let panelItem = NSMenuItem(title: "展开 / 收起状态栏面板", action: #selector(toggleDockedPanelAction(_:)), keyEquivalent: "")
-            panelItem.target = self
-            menu.addItem(panelItem)
-        } else {
-            let toggle = NSMenuItem(title: "显示 / 隐藏监控窗口", action: #selector(toggleWindow(_:)), keyEquivalent: "")
-            toggle.target = self
-            menu.addItem(toggle)
-            let reset = NSMenuItem(title: "重置窗口位置", action: #selector(resetPosition(_:)), keyEquivalent: "")
-            reset.target = self
-            menu.addItem(reset)
-            let collapseItem = NSMenuItem(title: "折叠 / 展开小窗", action: #selector(toggleCollapsed(_:)), keyEquivalent: "")
-            collapseItem.target = self
-            menu.addItem(collapseItem)
-        }
-        let dockItem = NSMenuItem(title: "停靠到状态栏（点击展开）", action: #selector(toggleDockedMode(_:)), keyEquivalent: "")
-        dockItem.target = self
-        dockItem.state = docked ? .on : .off
-        menu.addItem(dockItem)
-        let opacityItem = NSMenuItem(title: "不透明度（越高越实）", action: nil, keyEquivalent: "")
-        let opacityMenu = NSMenu(title: "不透明度")
-        for value in stride(from: 10, through: 100, by: 10) {
-            let title = value == 100 ? "100%（白底）" : "\(value)%"
-            let item = NSMenuItem(title: title, action: #selector(selectOpacity(_:)), keyEquivalent: "")
-            item.target = self
-            item.tag = value
-            item.state = (value == opacityPercent) ? .on : .off
-            opacityMenu.addItem(item)
-        }
-        opacityItem.submenu = opacityMenu
-        menu.addItem(opacityItem)
-        menu.addItem(NSMenuItem.separator())
-        let currentLimit = sysctlInt("kern.unixnu_charge_limit") ?? 0
-        let chargeTitle = currentLimit > 0 ? "充电上限（当前 \(currentLimit)%）" : "充电上限（当前关闭）"
-        let chargeItem = NSMenuItem(title: chargeTitle, action: nil, keyEquivalent: "")
-        let chargeMenu = NSMenu(title: "充电上限")
-        let offItem = NSMenuItem(title: "关闭（恢复满充）", action: #selector(selectChargeLimit(_:)), keyEquivalent: "")
-        offItem.target = self
-        offItem.tag = 0
-        offItem.state = currentLimit == 0 ? .on : .off
-        chargeMenu.addItem(offItem)
-        chargeMenu.addItem(NSMenuItem.separator())
-        for value in stride(from: 60, through: 95, by: 5) {
-            let item = NSMenuItem(title: "\(value)%", action: #selector(selectChargeLimit(_:)), keyEquivalent: "")
-            item.target = self
-            item.tag = value
-            item.state = currentLimit == value ? .on : .off
-            chargeMenu.addItem(item)
-        }
-        chargeItem.submenu = chargeMenu
-        menu.addItem(chargeItem)
-        menu.addItem(NSMenuItem.separator())
-        let quit = NSMenuItem(title: "退出监控", action: #selector(quitApp(_:)), keyEquivalent: "")
-        quit.target = self
-        menu.addItem(quit)
-        return menu
+        toggleWindow(nil)
     }
 
     private func defaultWindowOrigin() -> NSPoint {
@@ -1032,14 +913,6 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
         monitorView.refresh()
         savePosition()
         window.orderFrontRegardless()
-    }
-
-    @objc private func toggleDockedMode(_ sender: Any?) {
-        setDockedMode(!docked)
-    }
-
-    @objc private func toggleDockedPanelAction(_ sender: Any?) {
-        toggleDockedPanel()
     }
 
     private func setDockedMode(_ value: Bool) {
@@ -1149,25 +1022,10 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
         }
     }
 
-    @objc private func selectOpacity(_ sender: Any?) {
-        guard let item = sender as? NSMenuItem else { return }
-        setOpacityValue(item.tag)
-    }
-
     private func setOpacityValue(_ value: Int) {
         opacityPercent = max(10, min(100, value))
         UserDefaults.standard.set(opacityPercent, forKey: opacityKey)
         monitorView.opacityPercent = opacityPercent
-        DispatchQueue.main.async { [weak self] in
-            self?.refreshMenus()
-        }
-    }
-
-    private func refreshMenus() {
-        monitorView.contextMenu = makeMenu()
-        if statusItem != nil && !docked {
-            statusItem.menu = makeMenu()
-        }
     }
 
     @objc private func resetPosition(_ sender: Any?) {
@@ -1188,11 +1046,6 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
         alert.runModal()
     }
 
-    @objc private func selectChargeLimit(_ sender: Any?) {
-        guard let item = sender as? NSMenuItem else { return }
-        selectChargeLimitValue(item.tag)
-    }
-
     private func selectChargeLimitValue(_ value: Int) {
         let current = sysctlInt("kern.unixnu_charge_limit") ?? 0
         if value == current {
@@ -1209,6 +1062,11 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
             return
         }
         NSApp.activate(ignoringOtherApps: true)
+        if runPasswordlessChargeHelper(value, helperPath: helperPath) {
+            finishChargeLimitApply(value)
+            return
+        }
+        // 兼容旧安装器：如果尚未安装免密规则，回退到一次管理员授权。
         let source = "do shell script \"/usr/local/libexec/sheng-charge-limit set \(value)\" with administrator privileges"
         guard let script = NSAppleScript(source: source) else {
             showAlert("无法启动授权", "系统无法创建 AppleScript。")
@@ -1224,6 +1082,25 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
             }
             return
         }
+        finishChargeLimitApply(value)
+    }
+
+    private func runPasswordlessChargeHelper(_ value: Int, helperPath: String) -> Bool {
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/sudo")
+        process.arguments = ["-n", helperPath, "set", "\(value)"]
+        process.standardOutput = FileHandle.nullDevice
+        process.standardError = FileHandle.nullDevice
+        do {
+            try process.run()
+        } catch {
+            return false
+        }
+        process.waitUntilExit()
+        return process.terminationStatus == 0
+    }
+
+    private func finishChargeLimitApply(_ value: Int) {
         monitorView.refresh()
         if docked { updateStatusItem() }
         if value == 0 {
@@ -1249,7 +1126,6 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSWindowDelega
     func applicationWillTerminate(_ notification: Notification) {
         timer?.invalidate()
         removeDockedDismissObservers()
-        removeStatusRightClickMonitor()
         UserDefaults.standard.set(collapsed, forKey: collapsedKey)
         UserDefaults.standard.set(opacityPercent, forKey: opacityKey)
         savePosition()
