@@ -331,16 +331,16 @@ def enable_power_defaults(device_dir: Path) -> None:
     if existing:
         raise PatchError(f"BootWatchdogPolicy.c already contains power arguments: {existing}")
     replacement = (
-        '" disp-standby=3 armcpu-psci-idle=4 native-ufs-ah8=15 wifi-aspm=1 gpu-dcvs-hid-boost=1 '
+        '" disp-standby=3 armcpu-psci-idle=4 native-ufs-ah8=15 wifi-aspm=1 gpu-dcvs-hid-boost=1 gpu-dcvs-boost-ms=1000 '
         'gpu-owned-coherent=1 gpu-bundle-system=1'
     )
     patched = text.replace(anchor, replacement, 1)
-    for flag in ("disp-standby=3", "armcpu-psci-idle=4", "native-ufs-ah8=15", "wifi-aspm=1", "gpu-dcvs-hid-boost=1", "platform-sleep=1"):
+    for flag in ("disp-standby=3", "armcpu-psci-idle=4", "native-ufs-ah8=15", "wifi-aspm=1", "gpu-dcvs-hid-boost=1", "gpu-dcvs-boost-ms=1000", "platform-sleep=1"):
         if flag not in patched:
             raise PatchError(f"BootWatchdogPolicy.c: power flag missing after patch: {flag}")
     path.write_text(patched)
     print(
-        "enabled sheng power/HID defaults: disp-standby=3 armcpu-psci-idle=4 native-ufs-ah8=15 wifi-aspm=1 gpu-dcvs-hid-boost=1",
+        "enabled sheng power/HID defaults: disp-standby=3 armcpu-psci-idle=4 native-ufs-ah8=15 wifi-aspm=1 gpu-dcvs-hid-boost=1 gpu-dcvs-boost-ms=1000",
         flush=True,
     )
 
