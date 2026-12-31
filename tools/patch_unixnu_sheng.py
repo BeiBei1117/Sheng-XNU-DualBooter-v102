@@ -277,6 +277,34 @@ def enable_dpu_layers_arg(text: str) -> str:
     return "".join(lines)
 
 
+def disable_dpu_ubwc_arg(text: str) -> str:
+    """Set dpu-ubwc=0 in the macOS kernel_args (UBWC scanout A/B workaround).
+
+    Mode 2 (all) is the board default and has been observed to make direct
+    scanout wait on GPU fences for a large share of swaps.  Mode 0 uses linear
+    scanout; this variant exists only to validate that workaround on hardware.
+    """
+    lines = text.splitlines(keepends=True)
+    hits = 0
+    for index, raw in enumerate(lines):
+        if ('"kernel_args"' in raw and '"gpu-addon=1"' in raw
+                and '"fingerprint=1"' in raw):
+            if '"dpu-ubwc=0"' in raw:
+                hits += 1
+                continue
+            if raw.count('"dpu-ubwc=2"') != 1:
+                raise PatchError(
+                    f"board.toml: expected one dpu-ubwc=2 in the macOS kernel_args line, found {raw.count('\"dpu-ubwc=2\"')}"
+                )
+            lines[index] = raw.replace('"dpu-ubwc=2"', '"dpu-ubwc=0"', 1)
+            hits += 1
+    if hits != 1:
+        raise PatchError(
+            f"board.toml: expected one macOS kernel_args entry with gpu-addon and fingerprint, found {hits}"
+        )
+    return "".join(lines)
+
+
 def enable_thermal_monitor_args(text: str) -> str:
     """Enable the board's read-only SM8550 thermal probe for the monitor widget.
 
@@ -493,6 +521,7 @@ def apply_patch(device_dir: Path, partition_gib: int, data_gib: int | None = Non
     board_text = enable_macos_gpu_power_args(board_text)
     board_text = enable_dpu_layers_arg(board_text)
     board_text = enable_thermal_monitor_args(board_text)
+    board_text = disable_dpu_ubwc_arg(board_text)
     root_text = patch_root_layout_text(root_layout_path.read_text())
 
     # Validate the patched TOML before writing either file.
@@ -520,6 +549,8 @@ def apply_patch(device_dir: Path, partition_gib: int, data_gib: int | None = Non
             raise PatchError(f"patched macOS kernel_args is missing {flag}")
     if "dpu-layers=1" not in kernel_args:
         raise PatchError("patched macOS kernel_args is missing dpu-layers=1")
+    if "dpu-ubwc=0" not in kernel_args:
+        raise PatchError("patched macOS kernel_args is missing dpu-ubwc=0")
     for flag in ("thermal=1", "thermal-ms=1000"):
         if flag not in kernel_args:
             raise PatchError(f"patched macOS kernel_args is missing {flag}")
