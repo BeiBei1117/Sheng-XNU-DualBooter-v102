@@ -1,0 +1,539 @@
+diff --git a/package/BluetoothProbe.cpp b/package/BluetoothProbe.cpp
+index d9a5c6b70619f6414f033d6825cf4f9ca3321423..1bc90aed1f84e6db8ad88c8c27e55ac4b7d0b16a 100644
+--- a/package/BluetoothProbe.cpp
++++ b/package/BluetoothProbe.cpp
+@@ -24,12 +24,14 @@
+ #include "WcnPower.h"
+ #include "BluetoothFirmware.h"
+ #include "BluetoothHciTrace.h"
++#include "BluetoothSleepPolicy.h"
+ 
+ extern "C" int armcpu_spi_attach(uint32_t,bool,void(*)(void *),void *,uint32_t *,uint64_t *);
+ extern "C" int armcpu_spi_share(uint32_t,void(*)(void *),void *);
+ extern "C" int armcpu_spi_mask(uint32_t,bool);
+ extern "C" volatile int native_gpu_addon_stage;
+ extern "C" volatile uint32_t native_wifi_stats[29];
++extern "C" volatile uint32_t sheng_sleep_phase __attribute__((weak_import));
+ extern "C" {
+ volatile uint64_t native_bluetooth_stats[32];
+ uint8_t native_bluetooth_boot_rx[512];
+@@ -73,8 +75,18 @@ struct Bluetooth {
+     uint8_t address[6];
+     bool resources,powered,gated,clocked,serial_irq,wake_irq,service,initializing,loopback;
+     bool sleep_quiesced,sleep_gated_by_us;
++    uint64_t woke_grace_until;
++    uint32_t recovery_attempts;
+     uint8_t loop_rx[16];unsigned loop_length;
+ } bt;
++struct BtSleepDiag {
++    uint32_t stats[8]; // [0] quiesces, [1] resumes, [2] fallbacks, [3] darkwake_serviced, [4] close_deferred, [5] recoveries, [6] last_quiesce_ms, [7] state
++};
++BtSleepDiag *gBtSleepDiag;
++BtSleepDiag *btSleepDiag() {
++    if (!gBtSleepDiag) gBtSleepDiag = static_cast<BtSleepDiag *>(IOMallocZero(sizeof(BtSleepDiag)));
++    return gBtSleepDiag;
++}
+ constexpr unsigned kRx=79,kBtEnable=81,kSwCtrl=82;
+ constexpr uint32_t kBtEnableCfg=(7u<<6)|(1u<<9); // bt-en-pins: 16 mA, no bias, output
+ constexpr uint32_t kDmaBytes=32768;
+@@ -444,16 +456,29 @@ void powerResult(bool enabled,int error) {
+     if(error && bt.geni.error)printf("[bluetooth uart] error=%d irq=%x/%x/%x/%x\n",bt.geni.error,bt.geni.fault_irq[0],bt.geni.fault_irq[1],bt.geni.fault_irq[2],bt.geni.fault_irq[3]);
+ }
+ void sleepQuiesceOnWorker() {
++    const uint32_t seq = __atomic_load_n(&bt.sleep_seq, __ATOMIC_ACQUIRE);
+     if (!bt.sleep_quiesced) {
++        const uint64_t t0 = nowNs(nullptr);
++        BtSleepDiag *diag = btSleepDiag();
+         if (bt.powered) {
+             if (!bt.gated) {
+-                int ce = clockVote(nullptr, false);
++                int ce = -EBUSY;
++                for (unsigned attempt = 0; attempt < BT_SLEEP_QUIESCE_RETRIES; ++attempt) {
++                    ce = clockVote(nullptr, false);
++                    if (ce == 0) break;
++                    if (attempt + 1u < BT_SLEEP_QUIESCE_RETRIES) {
++                        pump(nullptr);
++                        waitUntil(nullptr, nowNs(nullptr) + 10000000ULL);
++                    }
++                }
+                 if (ce == 0) {
+                     bt.sleep_gated_by_us = true;
+                 } else {
++                    if (diag) diag->stats[2] = diag->stats[2] + 1;
+                     // Fallback if IBS clockVote raced with active traffic: force UART14 DMA quiesce before platform sleep.
+                     if (bt.geni.state == QBT_GENI_RUN) (void)quiesce();
+                     irqMask(nullptr, true);
++                    disarmRxWake();
+                     uwr(nullptr, 0x2ac, 0x80000001u);
+                     if (bt.clocked && serialClock(false)) bt.gated = true;
+                     bt.sleep_gated_by_us = true;
+@@ -463,17 +488,35 @@ void sleepQuiesceOnWorker() {
+             }
+         }
+         bt.sleep_quiesced = true;
++        if (diag) {
++            diag->stats[0] = diag->stats[0] + 1;
++            diag->stats[6] = static_cast<uint32_t>((nowNs(nullptr) - t0) / 1000000ULL);
++            diag->stats[7] = BtSleepQuiesced;
++        }
+     }
+-    __atomic_store_n(&bt.sleep_acked, __atomic_load_n(&bt.sleep_seq, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
++    __atomic_store_n(&bt.sleep_acked, seq, __ATOMIC_RELEASE);
+ }
+ void sleepResumeOnWorker() {
+     if (!bt.sleep_quiesced) return;
+     bt.sleep_quiesced = false;
++    __atomic_store_n(&bt.woke_grace_until, nowNs(nullptr) + BT_SLEEP_WAKE_GRACE_NS, __ATOMIC_RELEASE);
++    BtSleepDiag *diag = btSleepDiag();
++    if (diag) {
++        diag->stats[1] = diag->stats[1] + 1;
++        if (diag->stats[7] == BtSleepQuiesced) diag->stats[7] = BtSleepAwake;
++    }
+     if (!bt.powered) {bt.sleep_gated_by_us = false; return;}
+     if (bt.sleep_gated_by_us) {
+         bt.sleep_gated_by_us = false;
+-        if (bt.gated) (void)clockVote(nullptr, true);
+-        else if (bt.geni.state == QBT_GENI_STOPPED) (void)qbt_geni_resume(&bt.geni);
++        int rc = 0;
++        if (bt.gated) rc = clockVote(nullptr, true);
++        else if (bt.geni.state == QBT_GENI_STOPPED) rc = qbt_geni_resume(&bt.geni);
++        if (rc != 0 || bt.geni.state == QBT_GENI_FAILED) {
++            if (diag) diag->stats[5] = diag->stats[5] + 1;
++            if (bt.clocked && stopEngine() == 0 && prepareEngine() == 0) {
++                (void)qbt_geni_start(&bt.geni);
++            }
++        }
+         irqMask(nullptr, false);
+     }
+ }
+@@ -514,15 +557,55 @@ void worker(void *,wait_result_t) {
+ #endif
+         if (__atomic_load_n(&bt.sleep_requested, __ATOMIC_ACQUIRE)) {
+             sleepQuiesceOnWorker();
+-            waitUntil(nullptr, UINT64_MAX);
+-            continue;
++            const int ackedMatches = sheng_bt_sleep_quiesce_seq_reached(
++                __atomic_load_n(&bt.sleep_acked, __ATOMIC_ACQUIRE),
++                __atomic_load_n(&bt.sleep_seq, __ATOMIC_ACQUIRE));
++            const int hwSleeping = (&sheng_sleep_phase &&
++                __atomic_load_n(&sheng_sleep_phase, __ATOMIC_ACQUIRE) >= 2u) ? 1 : 0;
++            const uint32_t pendingPower = __atomic_load_n(&bt.power_request, __ATOMIC_ACQUIRE);
++            const uint32_t pendingTx = qbt_transport_tx_pending();
++            if (sheng_bt_should_resume_for_work(1u, ackedMatches, hwSleeping, pendingPower, pendingTx)) {
++                __atomic_store_n(&bt.sleep_requested, 0u, __ATOMIC_RELEASE);
++                __atomic_store_n(&bt.woke_grace_until, nowNs(nullptr) + BT_SLEEP_WAKE_GRACE_NS, __ATOMIC_RELEASE);
++                if (BtSleepDiag *diag = btSleepDiag()) {
++                    diag->stats[3] = diag->stats[3] + 1;
++                    diag->stats[7] = BtSleepDarkWakeResumed;
++                }
++            } else {
++                // Answer pending power requests without waking the quiesced UART/WCN rails so
++                // bluetoothd does not block waiting for a reply during lid-closed boot or sleep.
++                uint32_t command=__atomic_exchange_n(&bt.power_request,0u,__ATOMIC_ACQ_REL);
++                if(command==1u && bt.powered) powerResult(true,0);
++                else if(command==2u) { e=powerOff(); bt.sleep_gated_by_us=false; powerResult(false,e); }
++                else if(command==1u) powerResult(true,-EAGAIN);
++                waitUntil(nullptr, UINT64_MAX);
++                continue;
++            }
+         }
+         if (bt.sleep_quiesced) sleepResumeOnWorker();
+         uint32_t command=__atomic_exchange_n(&bt.power_request,0u,__ATOMIC_ACQ_REL);
+-        if(command){e=command==1?powerOn():powerOff();if(e && command==1)(void)powerOff();powerResult(command==1,e);}
++        if(command){
++            if(command==1)bt.recovery_attempts=0;
++            e=command==1?powerOn():powerOff();
++            if(e && command==1)(void)powerOff();
++            powerResult(command==1,e);
++            if(command==1 && !e)closeAt=0;
++        }
+         if(bt.powered) {
+             pump(nullptr);bool active=qbt_transport_active();
+-            if(active!=bt.service){qbt_set_service(bt.core,active);bt.service=active;closeAt=active?0:nowNs(nullptr)+500000000ULL;}
++            if(sheng_bt_should_cancel_close(active?1:0,__atomic_load_n(&bt.power_request,__ATOMIC_ACQUIRE)))closeAt=0;
++            if(active!=bt.service){
++                qbt_set_service(bt.core,active);bt.service=active;
++                if(active){closeAt=0;bt.recovery_attempts=0;}
++                else {
++                    const uint64_t graceUntil=__atomic_load_n(&bt.woke_grace_until,__ATOMIC_ACQUIRE);
++                    const uint64_t now=nowNs(nullptr);
++                    const int recentlyWoke=now<graceUntil?1:0;
++                    const uint32_t graceMs=sheng_bt_close_grace_ms(recentlyWoke);
++                    if(recentlyWoke){if(BtSleepDiag *diag=btSleepDiag())diag->stats[4]=diag->stats[4]+1;}
++                    closeAt=now+(uint64_t)graceMs*1000000ULL;
++                }
++            }
+             uint32_t wantCoex=__atomic_load_n(&bt.awdl_coex_want,__ATOMIC_ACQUIRE);
+             if(wantCoex!=bt.awdl_coex_applied){bt.awdl_coex_applied=wantCoex;qbt_set_wifi_coex(bt.core,wantCoex!=0);}
+             uint8_t tx[2048];size_t room=qbt_transmit_capacity(bt.core);
+@@ -530,8 +613,18 @@ void worker(void *,wait_result_t) {
+             if(room){uint32_t n=qbt_transport_tx_take(tx,(uint32_t)room);if(n && qbt_transmit(bt.core,tx,n))e=-EIO;}
+             qbt_step(bt.core);
+             struct qbt_info info;qbt_get_info(bt.core,&info);
+-            if(info.state==3 || bt.geni.state==QBT_GENI_FAILED || (closeAt && nowNs(nullptr)>=closeAt)) {
+-                int error=info.state==3?info.error:bt.geni.error;
++            const bool coreFailed=(info.state==3);
++            const bool geniFailed=(bt.geni.state==QBT_GENI_FAILED);
++            if(sheng_bt_should_recover_core(coreFailed?1:0,geniFailed?1:0,active?1:0,command,bt.recovery_attempts)) {
++                bt.recovery_attempts++;
++                if(BtSleepDiag *diag=btSleepDiag())diag->stats[5]=diag->stats[5]+1;
++                (void)powerOff();
++                e=powerOn();
++                if(e)(void)powerOff();
++                powerResult(true,e);
++                if(!e)closeAt=0;
++            } else if(coreFailed || geniFailed || (closeAt && nowNs(nullptr)>=closeAt)) {
++                int error=coreFailed?info.error:bt.geni.error;
+                 (void)powerOff();powerResult(false,error);closeAt=0;
+             }
+         }
+@@ -571,18 +664,29 @@ void worker(void *,wait_result_t) {
+ extern "C" void sheng_bt_sleep_quiesce(void);
+ #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+ IOReturn btSleepWake(void *, void *, natural_t message, IOService *, void *, vm_size_t) {
++    int pmEvent = BtSleepPmOther;
+     switch (message) {
+     case kIOMessageSystemWillSleep:
++        pmEvent = BtSleepPmWillSleep;
+         sheng_bt_sleep_quiesce();
+         break;
+     case kIOMessageSystemWillNotSleep:
++        pmEvent = BtSleepPmWillNotSleep;
++        break;
++    case kIOMessageSystemWillPowerOn:
++        pmEvent = BtSleepPmWillPowerOn;
++        break;
+     case kIOMessageSystemHasPoweredOn:
+-        __atomic_store_n(&bt.sleep_requested, 0u, __ATOMIC_RELEASE);
+-        if (__atomic_load_n(&bt.started, __ATOMIC_ACQUIRE)) wake(nullptr);
++        pmEvent = BtSleepPmHasPoweredOn;
+         break;
+     default:
+         break;
+     }
++    if (sheng_bt_should_clear_sleep_on_pm(pmEvent)) {
++        __atomic_store_n(&bt.sleep_requested, 0u, __ATOMIC_RELEASE);
++        __atomic_store_n(&bt.woke_grace_until, nowNs(nullptr) + BT_SLEEP_WAKE_GRACE_NS, __ATOMIC_RELEASE);
++        if (__atomic_load_n(&bt.started, __ATOMIC_ACQUIRE)) wake(nullptr);
++    }
+     return kIOReturnSuccess;
+ }
+ #endif
+@@ -594,10 +698,15 @@ extern "C" void sheng_bt_sleep_quiesce(void) {
+                                  : __atomic_add_fetch(&bt.sleep_seq, 1u, __ATOMIC_ACQ_REL);
+     wake(nullptr);
+     for (unsigned i = 0; i < 60u; ++i) {
+-        if ((int32_t)(__atomic_load_n(&bt.sleep_acked, __ATOMIC_ACQUIRE) - seq) >= 0) break;
++        if (sheng_bt_sleep_quiesce_seq_reached(__atomic_load_n(&bt.sleep_acked, __ATOMIC_ACQUIRE), seq)) break;
+         IOSleep(5);
+     }
+ }
++extern "C" int sheng_bluetooth_sleep_stats(uint32_t out[8]) {
++    if (!gBtSleepDiag) return 0;
++    for (unsigned i = 0; i < 8; ++i) out[i] = gBtSleepDiag->stats[i];
++    return 1;
++}
+ extern "C" size_t sheng_bluetooth_hci_dump(char *out, size_t capacity, uint64_t *cursor) {
+     return bt_hci_dump(__atomic_load_n(&hci_trace, __ATOMIC_ACQUIRE), out, capacity, cursor);
+ }
+diff --git a/package/BluetoothSleepPolicy.h b/package/BluetoothSleepPolicy.h
+new file mode 100644
+index 0000000000000000000000000000000000000000..95f60a9d3b5d221d070835cb7c4f9c63cd828978
+--- /dev/null
++++ b/package/BluetoothSleepPolicy.h
+@@ -0,0 +1,88 @@
++/* SPDX-License-Identifier: BSD-2-Clause-Patent */
++/* Pure-C sleep/DarkWake recovery policy for BluetoothProbe.cpp (host-tested by
++ * package/tests/bluetooth_sleep_policy_host.c). Prevents bluetoothd from exiting
++ * code 1 and wedging in Unknown/v0 c0 when macOS enters DarkWake without sending
++ * kIOMessageSystemHasPoweredOn, and gives bluetoothd respawn a clean grace window. */
++#ifndef BLUETOOTH_SLEEP_POLICY_H
++#define BLUETOOTH_SLEEP_POLICY_H
++
++#include <stdint.h>
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++#define BT_SLEEP_CLOSE_GRACE_NORMAL_MS 500u
++#define BT_SLEEP_CLOSE_GRACE_WAKE_MS   2000u
++#define BT_SLEEP_WAKE_GRACE_NS         UINT64_C(5000000000)
++#define BT_SLEEP_QUIESCE_RETRIES       3u
++
++enum BtSleepPmEvent {
++    BtSleepPmOther = 0,
++    BtSleepPmWillSleep = 1,
++    BtSleepPmWillNotSleep = 2,
++    BtSleepPmWillPowerOn = 3,
++    BtSleepPmHasPoweredOn = 4,
++};
++
++enum BtSleepState {
++    BtSleepAwake = 0,
++    BtSleepQuiesced = 1,
++    BtSleepDarkWakeResumed = 2,
++};
++
++static inline int sheng_bt_should_clear_sleep_on_pm(int pm_event)
++{
++    return pm_event == BtSleepPmWillNotSleep ||
++           pm_event == BtSleepPmWillPowerOn ||
++           pm_event == BtSleepPmHasPoweredOn;
++}
++
++/* Resume the worker during sleep_requested==1 when initial quiesce has completed
++ * (acked_matches!=0), the SoC is NOT inside ArmCpu's pre-halt window (hw_sleeping==0),
++ * and userspace actively issued a power request or queued HCI TX (DarkWake / early wake). */
++static inline int sheng_bt_should_resume_for_work(
++    uint32_t sleep_requested,
++    int acked_matches,
++    int hw_sleeping,
++    uint32_t power_request,
++    uint32_t tx_pending)
++{
++    if (!sleep_requested || !acked_matches || hw_sleeping) return 0;
++    return (power_request != 0u || tx_pending != 0u) ? 1 : 0;
++}
++
++static inline uint32_t sheng_bt_close_grace_ms(int recently_woke)
++{
++    return recently_woke ? BT_SLEEP_CLOSE_GRACE_WAKE_MS : BT_SLEEP_CLOSE_GRACE_NORMAL_MS;
++}
++
++static inline int sheng_bt_should_cancel_close(int active, uint32_t power_request)
++{
++    return (active || power_request == 1u) ? 1 : 0;
++}
++
++/* Only auto-recover a failed core/GENI session when a live client or power-on request wants it,
++ * and cap consecutive recoveries per failure episode so broken hardware never spin-loops. */
++static inline int sheng_bt_should_recover_core(
++    int core_failed,
++    int geni_failed,
++    int active,
++    uint32_t power_request,
++    uint32_t recovery_attempts)
++{
++    if (!core_failed && !geni_failed) return 0;
++    if (!active && power_request != 1u) return 0;
++    return recovery_attempts < 1u ? 1 : 0;
++}
++
++static inline int sheng_bt_sleep_quiesce_seq_reached(uint32_t acked, uint32_t seq)
++{
++    return (int32_t)(acked - seq) >= 0 ? 1 : 0;
++}
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif
+diff --git a/package/BootDiagExport.c b/package/BootDiagExport.c
+index 9ae28c8b10adf62a8d9b99da529976e793574188..4da422c381e3534802b33e331d88a6dffdbdde25 100644
+--- a/package/BootDiagExport.c
++++ b/package/BootDiagExport.c
+@@ -662,6 +662,7 @@ extern volatile uint32_t native_ufs_readv_enabled __attribute__((weak_import));
+ extern int sheng_wifi_aspm_control(int set, int value) __attribute__((weak_import));
+ extern volatile uint32_t sheng_wifi_sleep_off_enabled __attribute__((weak_import));
+ extern volatile uint32_t sheng_wifi_sleep_stats[6] __attribute__((weak_import));
++extern int sheng_bluetooth_sleep_stats(uint32_t out[8]) __attribute__((weak_import));
+ extern volatile uint32_t native_gpu_ifpc[12] __attribute__((weak_import));
+ extern int armcpu_stats_row(unsigned idx, char *buf, size_t cap) __attribute__((weak_import));
+ extern volatile uint32_t armcpu_sleep_deep[8] __attribute__((weak_import));
+@@ -1651,6 +1652,14 @@ static int unixnu_disp_diag SYSCTL_HANDLER_ARGS {
+            sheng_wifi_sleep_stats[2], sheng_wifi_sleep_stats[3], sheng_wifi_sleep_stats[4],
+            (int32_t)sheng_wifi_sleep_stats[5]);
+   }
++  if (&sheng_bluetooth_sleep_stats) {
++    uint32_t bs[8];
++    if (sheng_bluetooth_sleep_stats(bs)) {
++      static const char f_bts[] BL_DC_STR =
++        "[bluetooth sleep] q=%u r=%u fb=%u dw=%u cd=%u rec=%u ms=%u st=%u\n";
++      DD_PUT(f_bts, bs[0], bs[1], bs[2], bs[3], bs[4], bs[5], bs[6], bs[7]);
++    }
++  }
+   if (&native_ufs_stats_text) {
+     char urow[384];
+     urow[0] = '\0';
+diff --git a/package/ShengSleep.cpp b/package/ShengSleep.cpp
+index aba6e003f220d02640aef3deb578913dd70b9ff9..e73b31446fff801135dd66a02e5ceb1d53692716 100644
+--- a/package/ShengSleep.cpp
++++ b/package/ShengSleep.cpp
+@@ -72,6 +72,8 @@ extern "C" {
+ volatile int32_t sheng_sleep_stats[8];
+ // 1 between kIOMessageSystemWillSleep and kIOMessageSystemHasPoweredOn/WillNotSleep so board governor threads quiesce MMIO/RPMh/HFI.
+ volatile uint32_t sheng_system_sleeping;
++// 0 = awake, 1 = WillSleep preparing (userspace/touchpad can still abort), 2 = inside ArmCpu prepare()/restore() pre-halt.
++volatile uint32_t sheng_sleep_phase;
+ }
+ 
+ namespace {
+@@ -159,6 +161,7 @@ void prepare() {
+     // otherwise clear latched edge status so only motion while asleep raises the summary.
+     if (!pendingOpenWake && sheng_sleep_clear_lid_status(curLidClosed)) *reg(SHENG_SLEEP_LID_GPIO, kIntrStatus) = 0;
+     barrier();
++    __atomic_store_n(&sheng_sleep_phase, 2u, __ATOMIC_RELEASE);
+     sheng_sleep_stats[1] = sheng_sleep_stats[1] + 1;
+ }
+ 
+@@ -175,6 +178,7 @@ int shouldWake(uint32_t intid) {
+ }
+ 
+ void restore() {
++    __atomic_store_n(&sheng_sleep_phase, 1u, __ATOMIC_RELEASE);
+     for (uint32_t i = 0; i < SHENG_SLEEP_GPIO_COUNT; ++i) {
+         if (sheng_sleep_pin_usable(i) && gAsleep[i] != gSaved[i]) *reg(i, kIntrCfg) = gSaved[i];
+     }
+@@ -214,6 +218,7 @@ IOReturn sleepWake(void *, void *, natural_t message, IOService *, void *, vm_si
+         gSource = ShengWakeNone;
+         gLidClosedAtSleep = lidClosed();
+         __atomic_store_n(&sheng_system_sleeping, 1u, __ATOMIC_RELEASE);
++        __atomic_store_n(&sheng_sleep_phase, 1u, __ATOMIC_RELEASE);
+         const uint64_t freshState = sheng_sleep_state_pack(sleepGen, 0u);
+         __atomic_store_n(&gSleepGenState, freshState, __ATOMIC_RELEASE);
+         // Catch a lid-open that raced between capturing gLidClosedAtSleep and publishing sleepGen.
+@@ -247,6 +252,7 @@ IOReturn sleepWake(void *, void *, natural_t message, IOService *, void *, vm_si
+         const uint32_t active = sheng_sleep_state_active(sleepState);
+         const uint32_t intent = sheng_sleep_state_intent(sleepState);
+         __atomic_store_n(&sheng_system_sleeping, 0u, __ATOMIC_RELEASE);
++        __atomic_store_n(&sheng_sleep_phase, 0u, __ATOMIC_RELEASE);
+         if (sheng_keyboard_blank_changed) sheng_keyboard_blank_changed();
+         if (sheng_display_standby_wake_async) sheng_display_standby_wake_async();
+         const uint32_t wakeGen = sheng_display_standby_wake_gen();
+@@ -272,6 +278,7 @@ IOReturn sleepWake(void *, void *, natural_t message, IOService *, void *, vm_si
+         const uint32_t active = sheng_sleep_state_active(sleepState);
+         const uint32_t intent = sheng_sleep_state_intent(sleepState);
+         __atomic_store_n(&sheng_system_sleeping, 0u, __ATOMIC_RELEASE);
++        __atomic_store_n(&sheng_sleep_phase, 0u, __ATOMIC_RELEASE);
+         if (sheng_keyboard_blank_changed) sheng_keyboard_blank_changed();
+         if (sheng_display_standby_wake_async) sheng_display_standby_wake_async();
+         const uint32_t wakeGen = sheng_display_standby_wake_gen();
+diff --git a/package/tests/bluetooth_sleep_policy_host.c b/package/tests/bluetooth_sleep_policy_host.c
+new file mode 100644
+index 0000000000000000000000000000000000000000..fd2657477ad2e76751057f58dfbd6c5479bf24b0
+--- /dev/null
++++ b/package/tests/bluetooth_sleep_policy_host.c
+@@ -0,0 +1,58 @@
++/* SPDX-License-Identifier: BSD-2-Clause-Patent */
++#include <stdio.h>
++#include <stdlib.h>
++#include "../BluetoothSleepPolicy.h"
++
++static unsigned checks;
++#define CHECK(expr) do { \
++    if (!(expr)) { \
++        fprintf(stderr, "FAIL %s:%d: %s\n", __FILE__, __LINE__, #expr); \
++        exit(1); \
++    } \
++    checks++; \
++} while (0)
++
++int main(void)
++{
++    /* PM wake messages that must clear sleep_requested. */
++    CHECK(!sheng_bt_should_clear_sleep_on_pm(BtSleepPmOther));
++    CHECK(!sheng_bt_should_clear_sleep_on_pm(BtSleepPmWillSleep));
++    CHECK(sheng_bt_should_clear_sleep_on_pm(BtSleepPmWillNotSleep));
++    CHECK(sheng_bt_should_clear_sleep_on_pm(BtSleepPmWillPowerOn));
++    CHECK(sheng_bt_should_clear_sleep_on_pm(BtSleepPmHasPoweredOn));
++
++    /* DarkWake work-triggered resume policy. */
++    CHECK(!sheng_bt_should_resume_for_work(0u, 1, 0, 1u, 10u));
++    CHECK(!sheng_bt_should_resume_for_work(1u, 0, 0, 1u, 10u));
++    CHECK(!sheng_bt_should_resume_for_work(1u, 1, 1, 1u, 10u));
++    CHECK(!sheng_bt_should_resume_for_work(1u, 1, 0, 0u, 0u));
++    CHECK(sheng_bt_should_resume_for_work(1u, 1, 0, 1u, 0u));
++    CHECK(sheng_bt_should_resume_for_work(1u, 1, 0, 2u, 0u));
++    CHECK(sheng_bt_should_resume_for_work(1u, 1, 0, 0u, 4u));
++
++    /* Respawn closeAt grace window and cancellation. */
++    CHECK(sheng_bt_close_grace_ms(0) == 500u);
++    CHECK(sheng_bt_close_grace_ms(1) == 2000u);
++    CHECK(!sheng_bt_should_cancel_close(0, 0u));
++    CHECK(!sheng_bt_should_cancel_close(0, 2u));
++    CHECK(sheng_bt_should_cancel_close(1, 0u));
++    CHECK(sheng_bt_should_cancel_close(0, 1u));
++
++    /* Bounded core/GENI recovery on active client or power-on. */
++    CHECK(!sheng_bt_should_recover_core(0, 0, 1, 1u, 0u));
++    CHECK(!sheng_bt_should_recover_core(1, 0, 0, 0u, 0u));
++    CHECK(!sheng_bt_should_recover_core(0, 1, 0, 2u, 0u));
++    CHECK(sheng_bt_should_recover_core(1, 0, 1, 0u, 0u));
++    CHECK(sheng_bt_should_recover_core(0, 1, 0, 1u, 0u));
++    CHECK(!sheng_bt_should_recover_core(1, 1, 1, 1u, 1u));
++
++    /* Wrap-safe sequence comparison for idempotent double quiesce. */
++    CHECK(sheng_bt_sleep_quiesce_seq_reached(5u, 5u));
++    CHECK(sheng_bt_sleep_quiesce_seq_reached(6u, 5u));
++    CHECK(!sheng_bt_sleep_quiesce_seq_reached(4u, 5u));
++    CHECK(sheng_bt_sleep_quiesce_seq_reached(0u, 0xffffffffu));
++    CHECK(!sheng_bt_sleep_quiesce_seq_reached(0xfffffffeu, 0u));
++
++    printf("bluetooth sleep policy host: %u checks PASS\n", checks);
++    return 0;
++}
+diff --git a/scripts/build-gop-legacy-display-27.py b/scripts/build-gop-legacy-display-27.py
+index 6f29bbf5de1ff062e7b403dfc1134c0a3b6c0ecd..2b7fe8a28a51d6240dfb097259f373414bd58e07 100644
+--- a/scripts/build-gop-legacy-display-27.py
++++ b/scripts/build-gop-legacy-display-27.py
+@@ -1185,7 +1185,7 @@ sources = [ROOT / 'drivers/GopFramebuffer/NativeLegacyDisplay.cpp', ROOT / 'driv
+            ROOT / 'drivers/AppleKeyStoreState/NativeKeyStoreIdentityFile.h',
+            ROOT / f'scripts/hid-device-{BUILD}.json', hid_probe]
+ sources += [KITS / name for name in ('CpuFreqProbe.cpp', 'CpuFreqSnapshot.h', 'ThermalPolicy.h', 'ThermalProbe.h', 'ThermalProbe.cpp', 'ThermalLevel.h', 'ThermalLevel.cpp', 'GpuPowerProbe.cpp', 'GpuDcvsPolicy.h', 'GpuIfpc.h', 'GpuLlcc.h')]
+-sources += [KITS / name for name in ('BluetoothProbe.cpp', 'BluetoothFirmware.h', 'BluetoothHciTrace.h', 'WcnPower.h')]
++sources += [KITS / name for name in ('BluetoothProbe.cpp', 'BluetoothFirmware.h', 'BluetoothHciTrace.h', 'BluetoothSleepPolicy.h', 'WcnPower.h')]
+ sources += [KITS / name for name in ('AudioProbe.cpp', 'ShengAudioReach.c', 'ShengAudioReach.h', 'ShengGpr.c', 'ShengGpr.h',
+             'ShengAudioStream.h', 'ShengAudioOob.h', 'ShengCs35l43.c', 'ShengCs35l43.h', 'ShengStockFallbackEq.h',
+             'ShengCs35Halo.c', 'ShengCs35Halo.h', 'ShengStockAudio.h')]
+diff --git a/scripts/check-bluetooth-sleep-policy-host.py b/scripts/check-bluetooth-sleep-policy-host.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..3b2c5b997c71d50584d7ba33870b31b887f4c219
+--- /dev/null
++++ b/scripts/check-bluetooth-sleep-policy-host.py
+@@ -0,0 +1,44 @@
++#!/usr/bin/env python3
++"""Host ASan/UBSan checks for BluetoothSleepPolicy.h and BluetoothProbe.cpp wiring."""
++import subprocess
++import sys
++import tempfile
++from pathlib import Path
++
++ROOT = Path(__file__).resolve().parents[1]
++PACKAGE = ROOT / 'kits/sheng' if (ROOT / 'kits/sheng').is_dir() else ROOT / 'package'
++
++with tempfile.TemporaryDirectory(prefix='bt-sleep-policy-host-') as tmp:
++    tmp_path = Path(tmp)
++    for compiler, flags, name in (
++        ('cc', ['-std=c11'], 'bt-sleep-policy-c'),
++        ('c++', ['-x', 'c++', '-std=c++17'], 'bt-sleep-policy-cxx'),
++    ):
++        exe = tmp_path / name
++        subprocess.run(
++            [compiler, *flags, '-Wall', '-Wextra', '-Werror', '-O1', '-g',
++             '-fsanitize=address,undefined', str(PACKAGE / 'tests/bluetooth_sleep_policy_host.c'),
++             '-o', str(exe)],
++            check=True)
++        res = subprocess.run([str(exe)], capture_output=True, text=True)
++        sys.stderr.write(res.stderr)
++        if res.returncode != 0:
++            raise SystemExit(f'FAIL: bluetooth sleep policy host tests ({compiler})')
++        print(f'{compiler}: {res.stdout.strip()}')
++
++probe = (PACKAGE / 'BluetoothProbe.cpp').read_text()
++for marker in ('BluetoothSleepPolicy.h', 'kIOMessageSystemWillPowerOn', 'sheng_bt_should_resume_for_work',
++               'sheng_bt_close_grace_ms', 'sheng_bt_should_recover_core', 'sheng_bluetooth_sleep_stats',
++               'sheng_sleep_phase'):
++    if marker not in probe:
++        raise SystemExit(f'FAIL: BluetoothProbe.cpp missing {marker!r}')
++
++export = (PACKAGE / 'BootDiagExport.c').read_text()
++if 'sheng_bluetooth_sleep_stats' not in export or '[bluetooth sleep]' not in export:
++    raise SystemExit('FAIL: BootDiagExport.c missing [bluetooth sleep] export')
++
++builder = (ROOT / 'scripts/build-gop-legacy-display-27.py').read_text()
++if "'BluetoothSleepPolicy.h'" not in builder:
++    raise SystemExit('FAIL: build-gop-legacy-display-27.py missing BluetoothSleepPolicy.h')
++
++print('PASS: bluetooth sleep policy host tests and wiring invariants')

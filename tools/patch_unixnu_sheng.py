@@ -124,6 +124,57 @@ def apply_bootreset_patch(device_dir: Path) -> None:
     print("applied BootReset SDAM clear patch to package/BootReset.c")
 
 
+def apply_bluetooth_sleep_fix(device_dir: Path) -> None:
+    """Backport Huanmeng's Bluetooth DarkWake sleep-lock recovery onto the pinned source.
+
+    The 2026-12-31 image was built from UniXNU-sheng 68e4e530, which predates
+    Huanmeng's fix(bluetooth) commits 25f2cf2 and ec94466.  The on-device report
+    (2027-01-01) showed bluetoothd exiting code 1 and wedging in Unknown/v0 c0
+    after DarkWake.  Apply the net change of both commits to the freshly checked-out
+    device source, plus the small companion wiring that does not exist at the pin:
+    BootDiagExport.c [bluetooth sleep] rows, the ShengSleep sheng_sleep_phase
+    variable (0 awake, 1 preparing, 2 pre-halt), and the builder's source list.
+    """
+    patch_path = Path(__file__).resolve().parents[1] / "patches" / "bluetooth-darkwake-sleep-recovery.patch"
+    if not patch_path.is_file():
+        raise PatchError(f"Bluetooth sleep recovery patch not found: {patch_path}")
+    patch_text = patch_path.read_bytes().replace(b"\r\n", b"\n").replace(b"\r", b"\n").decode("utf-8")
+    result = subprocess.run(
+        ["git", "-C", str(device_dir), "apply", "--whitespace=nowarn", "-"],
+        input=patch_text,
+        capture_output=True,
+        text=True,
+    )
+    if result.returncode != 0:
+        raise PatchError(
+            f"Bluetooth sleep recovery patch failed:\n{result.stdout}\n{result.stderr}"
+        )
+    probe = device_dir / "package" / "BluetoothProbe.cpp"
+    policy = device_dir / "package" / "BluetoothSleepPolicy.h"
+    sleep = device_dir / "package" / "ShengSleep.cpp"
+    for path in (probe, policy, sleep):
+        if not path.is_file():
+            raise PatchError(f"Bluetooth sleep recovery patch did not produce {path}")
+    probe_text = probe.read_text(errors="replace")
+    for marker in ("BluetoothSleepPolicy.h", "sheng_bt_should_resume_for_work",
+                   "sheng_bt_close_grace_ms", "sheng_bt_should_recover_core",
+                   "sheng_bluetooth_sleep_stats", "sheng_sleep_phase"):
+        if marker not in probe_text:
+            raise PatchError(f"BluetoothProbe.cpp missing {marker!r} after Bluetooth sleep patch")
+    export_text = (device_dir / "package" / "BootDiagExport.c").read_text(errors="replace")
+    if "sheng_bluetooth_sleep_stats" not in export_text or "[bluetooth sleep]" not in export_text:
+        raise PatchError("BootDiagExport.c missing [bluetooth sleep] export after Bluetooth sleep patch")
+    sleep_text = sleep.read_text(errors="replace")
+    for marker in ("volatile uint32_t sheng_sleep_phase;", "&sheng_sleep_phase, 2u",
+                   "&sheng_sleep_phase, 1u", "&sheng_sleep_phase, 0u"):
+        if marker not in sleep_text:
+            raise PatchError(f"ShengSleep.cpp missing {marker!r} after Bluetooth sleep patch")
+    builder_text = (device_dir / "scripts" / "build-gop-legacy-display-27.py").read_text(errors="replace")
+    if "BluetoothSleepPolicy.h" not in builder_text:
+        raise PatchError("build-gop-legacy-display-27.py missing BluetoothSleepPolicy.h in its source list")
+    print("applied Bluetooth DarkWake sleep recovery (Huanmeng 25f2cf2 + ec94466, pin-adapted)", flush=True)
+
+
 def compute_geometry(userdata: dict, partition_gib: int) -> dict:
     if partition_gib < MIN_PARTITION_GIB:
         raise PatchError(
@@ -537,6 +588,7 @@ def apply_patch(device_dir: Path, partition_gib: int, data_gib: int | None = Non
     root_layout_path.write_text(root_text)
     board_path.write_text(board_text)
     apply_bootreset_patch(device_dir)
+    apply_bluetooth_sleep_fix(device_dir)
     apply_os404_battery_fix(device_dir)
     enable_power_defaults(device_dir)
     apply_ufs_log_window_guard(device_dir)
