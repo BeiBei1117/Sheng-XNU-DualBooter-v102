@@ -268,13 +268,14 @@ def patch_root_layout_text(text: str) -> str:
 
 
 def enable_macos_gpu_power_args(text: str) -> str:
-    """Enable the stock ACD/IFPC GPU power features for the macOS 27.3 entry.
+    """Enable the stock ACD GPU power feature for the macOS 27.3 entry.
 
-    Both switches are already implemented in the pinned UniXNU-sheng GPU driver
-    and have been hardware-tested by the huanmeng project on sheng 12GB.  They
-    are supplied as boot arguments only; no kernel, root image or Data change
-    is required.  Target exactly the macOS override command line, identified by
-    also carrying gpu-addon=1 and fingerprint=1.
+    ACD is already implemented in the pinned UniXNU-sheng GPU driver and has
+    been hardware-tested by the huanmeng project on sheng 12GB.  gpu-ifpc=1 is
+    intentionally not enabled: the mi6spro v21 tuning notes report that it can
+    hang the GPU during the first desktop composition.  Target exactly the
+    macOS override command line, identified by also carrying gpu-addon=1 and
+    fingerprint=1.
     """
     lines = text.splitlines(keepends=True)
     hits = 0
@@ -282,14 +283,13 @@ def enable_macos_gpu_power_args(text: str) -> str:
         if ('"kernel_args"' in raw and '"gpu-addon=1"' in raw
                 and '"fingerprint=1"' in raw):
             has_acd = '"gpu-acd=1"' in raw
-            has_ifpc = '"gpu-ifpc=1"' in raw
-            if has_acd and has_ifpc:
+            if '"gpu-ifpc=1"' in raw:
+                raise PatchError("board.toml: unexpected gpu-ifpc=1 in the macOS kernel_args")
+            if has_acd:
                 hits += 1
                 continue
-            if has_acd or has_ifpc:
-                raise PatchError("board.toml: only one macOS GPU power argument is present")
             old = '"gpu-addon=1"'
-            raw = raw.replace(old, '"gpu-addon=1", "gpu-acd=1", "gpu-ifpc=1"', 1)
+            raw = raw.replace(old, '"gpu-addon=1", "gpu-acd=1"', 1)
             lines[index] = raw
             hits += 1
     if hits != 1:
@@ -302,7 +302,7 @@ def enable_macos_gpu_power_args(text: str) -> str:
 def enable_dpu_layers_arg(text: str) -> str:
     """Use a single compositing layer on the internal display (huanmeng daily config).
 
-    Huanmeng's hardware-tested stable configuration with gpu-acd=1/gpu-ifpc=1
+    Huanmeng's hardware-tested stable configuration with gpu-acd=1
     sets dpu-layers=1.  Keep the display to one layer to avoid the
     multi-layer/GPU-power interaction seen as slow wake and browser stalls.
     """
@@ -310,7 +310,7 @@ def enable_dpu_layers_arg(text: str) -> str:
     hits = 0
     for index, raw in enumerate(lines):
         if ('"kernel_args"' in raw and '"gpu-addon=1"' in raw
-                and '"gpu-acd=1"' in raw and '"gpu-ifpc=1"' in raw
+                and '"gpu-acd=1"' in raw
                 and '"fingerprint=1"' in raw):
             if '"dpu-layers=1"' in raw:
                 hits += 1
@@ -323,7 +323,7 @@ def enable_dpu_layers_arg(text: str) -> str:
             hits += 1
     if hits != 1:
         raise PatchError(
-            f"board.toml: expected one macOS kernel_args entry with gpu acd/ifpc and fingerprint, found {hits}"
+            f"board.toml: expected one macOS kernel_args entry with gpu acd and fingerprint, found {hits}"
         )
     return "".join(lines)
 
@@ -359,12 +359,72 @@ def enable_thermal_monitor_args(text: str) -> str:
     return "".join(lines)
 
 
+def tune_macos_stability_args(text: str) -> str:
+    """Drop the conflicting display/sensor switches identified by mi6spro v21.
+
+    The reference tuning notes report that dpu-ubwc=2 and als=2 caused 120 Hz
+    frame drops / fence waits and Wi-Fi or sensor conflicts on the same sheng
+    board.  Keep dpu-layers=1 (our shim-gated DPU combination) and leave all
+    other display arguments untouched; this only removes the two known-bad
+    switches from the macOS 27.3 override entry.
+    """
+    lines = text.splitlines(keepends=True)
+    hits = 0
+    for index, raw in enumerate(lines):
+        if ('"kernel_args"' in raw and '"gpu-addon=1"' in raw
+                and '"fingerprint=1"' in raw and '"dpu-layers=1"' in raw):
+            for flag in ('"dpu-ubwc=2"', '"als=2"'):
+                if flag not in raw:
+                    continue
+                # Remove the token together with one adjacent separator.
+                raw = raw.replace(f"{flag}, ", "", 1)
+                if flag in raw:
+                    raw = raw.replace(f", {flag}", "", 1)
+                if flag in raw:
+                    raise PatchError(f"board.toml: could not remove {flag} cleanly")
+            lines[index] = raw
+            hits += 1
+    if hits != 1:
+        raise PatchError(
+            f"board.toml: expected one macOS kernel_args entry with gpu-addon, fingerprint, and dpu-layers, found {hits}"
+        )
+    return "".join(lines)
+
+
+def tune_maxvnodes(text: str) -> str:
+    """Raise the ADT vnode limit from the 32768 bring-up ceiling to 98304.
+
+    The reference mi6spro v21 notes show the 32768 limit is exhausted once a
+    few Electron/browser apps are open, after which vnode reclamation stalls
+    the UI.  98304 is the tested value for the same sheng desktop workload.
+    """
+    old = '"kern.maxvnodes" = 32768'
+    new = '"kern.maxvnodes" = 98304'
+    if text.count(old) == 1:
+        return text.replace(old, new, 1)
+    if text.count(new) == 1 and old not in text:
+        return text
+    raise PatchError(
+        f'board.toml: expected one "kern.maxvnodes" = 32768 under [adt.defaults.u32], '
+        f'found old={text.count(old)} new={text.count(new)}'
+    )
+
+
 def enable_power_defaults(device_dir: Path) -> None:
-    """Enable the verified build289 low-power switches in the kernel's built-in args.
+    """Enable the mi6spro v21-aligned stability and power switches in built-in args.
 
     The bootloader command line is already 990 of the 1000 allowed bytes, so
     these switches go into PE_builtin_boot_args next to the other macOS
     defaults.  The boot command line still wins for any explicit override.
+
+    Reference values from meqinxi-hub/mi6spro v21:
+      * disp-standby=0: avoid the 120 Hz fence-wait/frame-drop interaction;
+      * native-ufs-ah8=0: avoid the UFS auto-hibernate timeout storms;
+      * wifi-aspm=0: avoid en0/AWDL retransmission timeouts with ASPM on;
+      * platform-sleep-psci=0: keep platform sleep on the non-PSCI deep wait
+        path; the unset default is 0x40000004 which the same notes flag as a
+        watchdog-reset risk;
+      * keep Huanmeng's GPU DCVS HID boost and armcpu-psci-idle=4.
     """
     path = device_dir / "package" / "BootWatchdogPolicy.c"
     if not path.is_file():
@@ -382,16 +442,19 @@ def enable_power_defaults(device_dir: Path) -> None:
     if existing:
         raise PatchError(f"BootWatchdogPolicy.c already contains power arguments: {existing}")
     replacement = (
-        '" disp-standby=3 armcpu-psci-idle=4 native-ufs-ah8=15 wifi-aspm=1 gpu-dcvs-hid-boost=1 gpu-dcvs-boost-ms=1000 '
+        '" platform-sleep-psci=0 disp-standby=0 armcpu-psci-idle=4 native-ufs-ah8=0 wifi-aspm=0 '
+        'gpu-dcvs-hid-boost=1 gpu-dcvs-boost-ms=1000 '
         'gpu-owned-coherent=1 gpu-bundle-system=1'
     )
     patched = text.replace(anchor, replacement, 1)
-    for flag in ("disp-standby=3", "armcpu-psci-idle=4", "native-ufs-ah8=15", "wifi-aspm=1", "gpu-dcvs-hid-boost=1", "gpu-dcvs-boost-ms=1000", "platform-sleep=1"):
+    for flag in ("platform-sleep-psci=0", "disp-standby=0", "armcpu-psci-idle=4", "native-ufs-ah8=0",
+                 "wifi-aspm=0", "gpu-dcvs-hid-boost=1", "gpu-dcvs-boost-ms=1000", "platform-sleep=1"):
         if flag not in patched:
             raise PatchError(f"BootWatchdogPolicy.c: power flag missing after patch: {flag}")
     path.write_text(patched)
     print(
-        "enabled sheng power/HID defaults: disp-standby=3 armcpu-psci-idle=4 native-ufs-ah8=15 wifi-aspm=1 gpu-dcvs-hid-boost=1 gpu-dcvs-boost-ms=1000",
+        "enabled sheng v21-aligned stability/power defaults: platform-sleep-psci=0 disp-standby=0 "
+        "armcpu-psci-idle=4 native-ufs-ah8=0 wifi-aspm=0 gpu-dcvs-hid-boost=1 gpu-dcvs-boost-ms=1000",
         flush=True,
     )
 
@@ -544,6 +607,8 @@ def apply_patch(device_dir: Path, partition_gib: int, data_gib: int | None = Non
     board_text = enable_macos_gpu_power_args(board_text)
     board_text = enable_dpu_layers_arg(board_text)
     board_text = enable_thermal_monitor_args(board_text)
+    board_text = tune_macos_stability_args(board_text)
+    board_text = tune_maxvnodes(board_text)
     root_text = patch_root_layout_text(root_layout_path.read_text())
 
     # Validate the patched TOML before writing either file.
@@ -566,9 +631,11 @@ def apply_patch(device_dir: Path, partition_gib: int, data_gib: int | None = Non
     if fingerprint is not True:
         raise PatchError("patched macOS fingerprint runtime is not enabled")
     kernel_args = macos.get("payload", {}).get("kernel_args", [])
-    for flag in ("gpu-acd=1", "gpu-ifpc=1"):
-        if flag not in kernel_args:
-            raise PatchError(f"patched macOS kernel_args is missing {flag}")
+    if "gpu-acd=1" not in kernel_args:
+        raise PatchError("patched macOS kernel_args is missing gpu-acd=1")
+    for flag in ("gpu-ifpc=1", "dpu-ubwc=2", "als=2"):
+        if flag in kernel_args:
+            raise PatchError(f"patched macOS kernel_args still contains {flag}")
     if "dpu-layers=1" not in kernel_args:
         raise PatchError("patched macOS kernel_args is missing dpu-layers=1")
     for flag in ("thermal=1", "thermal-ms=1000"):
@@ -576,6 +643,11 @@ def apply_patch(device_dir: Path, partition_gib: int, data_gib: int | None = Non
             raise PatchError(f"patched macOS kernel_args is missing {flag}")
     if len(" ".join(kernel_args)) > 1000:
         raise PatchError("patched macOS kernel_args exceeds the 1000-byte boot argument limit")
+    adt_defaults = patched.get("adt", {}).get("defaults", {}).get("u32", {})
+    if adt_defaults.get("kern.maxvnodes") != 98304:
+        raise PatchError(
+            f"patched board.toml kern.maxvnodes is {adt_defaults.get('kern.maxvnodes')!r}, expected 98304"
+        )
 
     # Check GitHub output format early too.
     report = {
